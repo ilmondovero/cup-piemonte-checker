@@ -232,6 +232,14 @@ re!(
     r#"(?i)class="[^"]*g-recaptcha|grecaptcha\.|hcaptcha\.com|h-captcha|challenges\.cloudflare\.com|cf-turnstile|cf-chl|__cf_chl|cf_clearance|Just a moment\.\.\.|friendlycaptcha|frc-captcha|altcha|datadome|captcha-delivery\.com|perimeterx|px-captcha|_pxhd|_Incapsula_Resource|incap_ses|visid_incap|_abck|bm_sz|ak_bmsc"#
 );
 
+/// L'inizio dei messaggi che riportano un errore detto dal portale (anche temporaneo): si riprova.
+pub const RISPOSTA_PORTALE: &str = "Il portale ha risposto: ";
+/// Come `RISPOSTA_PORTALE`, nel passo Prestazioni.
+pub const NON_VA_AVANTI: &str = "Il portale non va avanti: ";
+
+/// "Sposta" premuto, ma la pagina degli appuntamenti non e' arrivata (come nel bot, si riprova).
+pub const SPOSTA_NON_APERTO: &str = "Il portale non ha aperto la pagina degli appuntamenti dopo 'Sposta'";
+
 /// La frase di una verifica antibot: e' una pagina non riconosciuta da segnalare subito.
 pub const ANTIBOT: &str = "Il portale chiede una verifica antibot";
 
@@ -449,6 +457,7 @@ re!(AVANTI_PASSO, r#"id="(_ricettaelettronica_WAR_cupprenotazione_:[^"]*nextButt
 re!(GIA_PRESENTE, r"(?i)\bgi(?:à|a'?)\s+presente");
 re!(RICETTA_RIFIUTATA, r"(?i)ricett|\bnre\b|codice fiscale|scadut|inesistent");
 re!(DISSERVIZIO, r"(?i)disponibil|temporane|riprov|servizio|token|captcha");
+re!(CAPTCHA_CHIESTO, r"(?i)captcha|\brobot\b|verifica di sicurezza");
 re!(QUATTRO_LETTERE, r"[A-Za-z]{4}");
 re!(CF_DENTRO, r"[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]");
 re!(LUNGO_ALFANUMERICO, r"[0-9A-Z]{15,}");
@@ -834,7 +843,8 @@ pub fn pulsanti_avanti(pagina: &str) -> Vec<String> {
 
 /// Come il portale risponde al passo "Ricerca" di una prenotazione nuova: Ok se va avanti, `GiaPrenotata` se la
 /// ricetta ha gia' un appuntamento, `NonTrovata` se il portale la rifiuta (scaduta, inesistente...). Un disservizio
-/// che nomina la ricetta ("Servizio ricetta elettronica non disponibile") si riprova: e' `Inattesa`.
+/// che nomina la ricetta ("Servizio ricetta elettronica non disponibile") si riprova: e' `Inattesa`. Se chiede un
+/// captcha e' la verifica antibot (`ANTIBOT`).
 pub fn esito_ricerca(xml: &str) -> Result<(), Errore> {
     let errori = errori(xml);
     if let Some(e) = errori.iter().find(|e| GIA_PRESENTE.is_match(e)) {
@@ -843,8 +853,11 @@ pub fn esito_ricerca(xml: &str) -> Result<(), Errore> {
     if let Some(e) = errori.iter().find(|e| RICETTA_RIFIUTATA.is_match(e) && !DISSERVIZIO.is_match(e)) {
         return Err(Errore::NonTrovata(e.clone()));
     }
+    if errori.iter().any(|e| CAPTCHA_CHIESTO.is_match(e)) {
+        return Err(Errore::Inattesa(ANTIBOT.into()));
+    }
     match errori.first() {
-        Some(e) => Err(Errore::Inattesa(format!("Il portale ha risposto: {e}"))),
+        Some(e) => Err(Errore::Inattesa(format!("{RISPOSTA_PORTALE}{e}"))),
         None => Ok(()),
     }
 }
@@ -1028,6 +1041,19 @@ mod test {
         let fuori = appuntamento("Lunedì 6 Settembre 2027", "SEDE", "AMB", "TORINO (TO)", None)
             + &format!(r#"<div id="{A}:s9"></div><span>Seleziona</span>"#);
         assert_eq!(date_disponibili(&fuori, None)[0].seleziona, None);
+    }
+
+    #[test]
+    fn captcha_chiesto_alla_ricerca_e_antibot() {
+        let xml = |m: &str| format!(r#"<div class="messagifyMsg alert-danger">{m}</div>"#);
+        for m in ["Completare il captcha", "Verifica di sicurezza non superata", "Sei un robot?"] {
+            let e = esito_ricerca(&xml(m)).unwrap_err();
+            assert!(matches!(&e, Errore::Inattesa(t) if t == ANTIBOT), "{m}: {e:?}");
+        }
+        for m in ["Servizio momentaneamente non disponibile", "PROSTATECTOMIA ROBOTICA non prenotabile online"] {
+            let e = esito_ricerca(&xml(m)).unwrap_err();
+            assert!(matches!(&e, Errore::Inattesa(t) if t.starts_with(RISPOSTA_PORTALE)), "{m}: {e:?}");
+        }
     }
 
     #[test]

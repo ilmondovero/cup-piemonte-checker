@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::archivio::{Archivio, Data, Dati, Esito, Ricetta, Visita, NOTIFICATE_MAX};
 use crate::registro::Registro;
-use crate::segnalazioni;
+use crate::segnalazioni::{self, Lettura};
 
 /// Secondi tra due controlli della stessa ricetta: come il bot.
 pub const INTERVALLO: i64 = 20 * 60;
@@ -203,10 +203,33 @@ pub fn tipo(e: &Errore) -> String {
     }
 }
 
-/// Una pagina che il motore non riconosce (sito cambiato): non un codice HTTP inatteso (sovraccarico, manutenzione)
-/// e non un errore interno del controllo (lo segnala il gancio del panico).
-pub fn non_riconosciuta(e: &Errore) -> bool {
-    matches!(e, Errore::Inattesa(m) if !m.starts_with("HTTP ") && m != INTERNO)
+/// Cosa dice un errore sulle pagine del portale. Un errore detto dal portale di solito passa (si segnala solo se
+/// dura); rete, sovraccarico ed errori dell'app non dicono nulla (il panico lo segnala il suo gancio); la verifica
+/// antibot si segnala a parte. Ogni altra risposta inattesa e' una pagina da segnalare, anche dove il bot riprova
+/// soltanto: l'app non confronta le impronte delle pagine.
+pub fn lettura(e: &Errore) -> Lettura {
+    use cup_core::analisi::{NON_VA_AVANTI, RISPOSTA_PORTALE, SPOSTA_NON_APERTO};
+    use cup_core::errore::{CAMPI_NON_CODIFICABILI, CLIENT_NON_DISPONIBILE, RISPOSTA_ILLEGGIBILE};
+    match e {
+        Errore::NonTrovata(_) | Errore::NonAttiva { .. } | Errore::Doppione(_) | Errore::GiaPrenotata(_) => {
+            Lettura::Letta
+        }
+        Errore::Inattesa(_) if antibot(e) => Lettura::NonDice,
+        Errore::Inattesa(m)
+            if m.starts_with("HTTP ")
+                || [INTERNO, RISPOSTA_ILLEGGIBILE, CAMPI_NON_CODIFICABILI, CLIENT_NON_DISPONIBILE]
+                    .contains(&m.as_str()) =>
+        {
+            Lettura::NonDice
+        }
+        Errore::Inattesa(m)
+            if m.starts_with(RISPOSTA_PORTALE) || m.starts_with(NON_VA_AVANTI) || m == SPOSTA_NON_APERTO =>
+        {
+            Lettura::ErroreDelPortale
+        }
+        Errore::Inattesa(_) => Lettura::NonRiconosciuta,
+        _ => Lettura::NonDice,
+    }
 }
 
 const INTERNO: &str = "errore interno del controllo";
@@ -524,12 +547,12 @@ pub fn giro(
         ),
         Err(e) => format!("ricetta {}: {} dopo {secondi} s", r.id, tipo(e)),
     });
-    // due pagine non riconosciute di fila: una segnalazione allo sviluppatore, se l'utente le ha accese
+    // pagine non riconosciute o errori che durano: una segnalazione allo sviluppatore, se l'utente le ha accese;
     // una verifica antibot si segnala subito, senza aspettare che si ripeta
     if esito.as_ref().err().is_some_and(antibot) {
         segnalazioni::antibot();
     }
-    segnalazioni::controllo(esito.as_ref().err().is_some_and(|e| non_riconosciuta(e) && !antibot(e)));
+    let letto = esito.as_ref().err().map_or(Lettura::Letta, lettura);
     // una pagina d'ingresso senza modulo si segnala solo se dura; un controllo che l'ha letta chiude il guasto
     let pagina = if r.nuova { "ricerca" } else { "elenco" };
     match &esito {
@@ -546,6 +569,8 @@ pub fn giro(
         let x = d.ricette.iter_mut().find(|x| x.id == r.id && impostazioni(x) == impostazioni(&r));
         match x {
             Some(x) => {
+                // dentro: l'esito di una ricetta cambiata nel frattempo non conta
+                segnalazioni::controllo(r.id, letto);
                 let attiva = x.attiva;
                 // sulla ricetta di adesso: l'automatica puo' essere stata spenta durante il controllo
                 let scelta = esito.as_ref().ok().and_then(|c| da_sola(x, c, chrono::Local::now().date_naive()));
@@ -746,9 +771,35 @@ mod test {
     }
 
     #[test]
+    fn un_errore_detto_dal_portale_non_e_una_pagina_non_riconosciuta() {
+        let l = |m: &str| lettura(&Errore::Inattesa(m.into()));
+        // messaggi del portale: di solito passano, contano solo se durano
+        for m in [
+            "Il portale ha risposto: Servizio momentaneamente non disponibile",
+            "Il portale non va avanti: Prestazione non prenotabile",
+            "Il portale non ha aperto la pagina degli appuntamenti dopo 'Sposta'",
+        ] {
+            assert_eq!(l(m), Lettura::ErroreDelPortale, "{m}");
+        }
+        // risposte andate storte ed errori dell'app: non dicono nulla
+        for m in ["risposta inattesa del portale", "campi non codificabili", "client HTTP non disponibile"] {
+            assert_eq!(l(m), Lettura::NonDice, "{m}");
+        }
+        // una pagina che il motore non sa leggere resta da segnalare
+        for m in [
+            "Il portale è rimasto alla ricerca della ricetta: x",
+            "Il portale è passato al Riepilogo prima degli appuntamenti: non proseguo",
+            "Data dell'appuntamento attuale non leggibile",
+        ] {
+            assert_eq!(l(m), Lettura::NonRiconosciuta, "{m}");
+        }
+        assert_eq!(lettura(&Errore::NonTrovata("x".into())), Lettura::Letta);
+    }
+
+    #[test]
     fn disservizio_non_e_una_pagina_non_riconosciuta() {
         let e = Errore::NonDisponibile { pagina: "elenco" };
-        assert!(!non_riconosciuta(&e));
+        assert_eq!(lettura(&e), Lettura::NonDice);
         assert_eq!(tipo(&e), "pagina del CUP non disponibile (elenco)");
         // la verifica antibot invece e' una cosa a se', segnalata subito
         assert!(antibot(&Errore::Inattesa(cup_core::analisi::ANTIBOT.into())) && !antibot(&e));
@@ -872,9 +923,12 @@ mod test {
         assert_eq!(e(s), format!("risposta inattesa ({s})"));
         assert_eq!(e("timeout dell'area"), "risposta inattesa (timeout dell'area)");
         // da segnalare: una pagina non riconosciuta, non un codice HTTP o un errore interno
-        assert!(non_riconosciuta(&Errore::Inattesa(s.into())));
-        assert!(!non_riconosciuta(&Errore::Inattesa("HTTP 500, risposta inattesa".into())));
-        assert!(!non_riconosciuta(&Errore::Inattesa(INTERNO.into())) && !non_riconosciuta(&Errore::Timeout));
+        assert_eq!(lettura(&Errore::Inattesa(s.into())), Lettura::NonRiconosciuta);
+        for e in
+            [Errore::Inattesa("HTTP 500, risposta inattesa".into()), Errore::Inattesa(INTERNO.into()), Errore::Timeout]
+        {
+            assert_eq!(lettura(&e), Lettura::NonDice, "{e:?}");
+        }
         assert_eq!(cup_core::analisi::id_breve("x:riga_RSSMRA80A01L219X"), "?");
         assert_eq!(cup_core::analisi::id_breve("x:riga_010A00000000001_b"), "?");
         assert_eq!(cup_core::analisi::id_breve("x:prestazioni-nextButton-main"), "prestazioni-nextButton-main");

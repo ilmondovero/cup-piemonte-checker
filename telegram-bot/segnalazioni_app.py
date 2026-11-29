@@ -20,7 +20,7 @@ import impronte
 
 VERSIONE = 1
 TIPI = {"panico": "l'app si e' chiusa per un errore interno", "avvio": "l'app non riesce a partire",
-        "aggiornamento": "aggiornamento non riuscito", "portale": "pagina del portale non riconosciuta",
+        "aggiornamento": "aggiornamento non riuscito", "portale": "problema sulle pagine del portale",
         "errore": "esito incerto o errore"}
 MAX_CORPO = 32 * 1024
 MAX_TESTO, MAX_RAPPORTO = 200, 24000

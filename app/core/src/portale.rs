@@ -141,8 +141,8 @@ impl Modulo {
             .metti("ice.view", &self.vista)
             .con(campi)
             .metti("javax.faces.ViewState", &self.view_state);
-        let corpo =
-            serde_urlencoded::to_string(&dati.0).map_err(|_| Errore::Inattesa("campi non codificabili".into()))?;
+        let corpo = serde_urlencoded::to_string(&dati.0)
+            .map_err(|_| Errore::Inattesa(crate::errore::CAMPI_NON_CODIFICABILI.into()))?;
         let r = client
             .post(&self.url)
             .header("Faces-Request", "partial/ajax")
@@ -242,7 +242,7 @@ impl Sessione {
             .connect_timeout(CONNESSIONE)
             .timeout(risposta)
             .build()
-            .map_err(|_| Errore::Inattesa("client HTTP non disponibile".into()))?;
+            .map_err(|_| Errore::Inattesa(crate::errore::CLIENT_NON_DISPONIBILE.into()))?;
         Ok(Sessione {
             client,
             base: base.into(),
@@ -432,7 +432,7 @@ impl Sessione {
             let xml =
                 Modulo::da_pagina(&pagina, id)?.invia(&self.client, &self.base, campi.con(evento(b, None, true)))?;
             if let Some(e) = analisi::errori(&xml).first() {
-                return Err(Errore::Inattesa(format!("Il portale non va avanti: {e}")));
+                return Err(Errore::Inattesa(format!("{}{e}", analisi::NON_VA_AVANTI)));
             }
             pagina = self.segui(&xml)?;
             self.carrello(&pagina);
@@ -458,7 +458,7 @@ impl Sessione {
         lista.modulo.invia(&self.client, &self.base, self.ricerca().con(evento(&sposta, Some("activate"), true)))?;
         let pagina = self.pagina(RICETTA)?; // qui il portale calcola le disponibilita': puo' essere lento
         if !pagina.contains("Appuntamenti Proposti") {
-            return Err(Errore::Inattesa("Il portale non ha aperto la pagina degli appuntamenti dopo 'Sposta'".into()));
+            return Err(Errore::Inattesa(analisi::SPOSTA_NON_APERTO.into()));
         }
         self.modo = Modo::Sposta;
         self.appuntamenti(&pagina, estendi)

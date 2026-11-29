@@ -11,7 +11,8 @@
 //!   dell'utente diventano segnaposto.
 //! - Quando: un panico (scritto su un file dal gancio del panico, senza rete, e mandato all'avvio dopo), un avvio
 //!   non riuscito, un aggiornamento non riuscito che conta, una pagina del portale non riconosciuta due controlli di
-//!   fila, un esito incerto dopo una conferma o una disdetta.
+//!   fila, problemi del portale che durano (pagina non disponibile, errore che non passa sulla stessa ricetta), il
+//!   pulsante Sposta che manca, una verifica antibot, un esito incerto dopo una conferma o una disdetta.
 //! - Quante: lo stesso tipo al massimo una volta ogni 6 ore, la stessa frase una volta al giorno, 10 al giorno, 5 in
 //!   attesa (con la coda piena si butta la piu' vecchia). Si mandano da un thread a parte: niente qui deve fermare controlli, operazioni, avvio o aggiornamenti.
 //! - Rete che non va (o il server che dice "troppe"): si riprova al prossimo avvio, al massimo TENTATIVI volte.
@@ -68,17 +69,35 @@ pub const PROLUNGATO: &str = "Pagina del CUP non disponibile da almeno 30 minuti
 pub const SENZA_SPOSTA: &str = "Pulsante Sposta non trovato: nell'elenco non ne vedo";
 pub const SPOSTA_NON_ASSOCIATO: &str = "Pulsante Sposta non associato alla riga (possibile errore dell'app)";
 pub const ANTIBOT: &str = "Il portale chiede una verifica antibot";
+pub const PORTALE_INSISTE: &str =
+    "Il portale non fa proseguire la stessa ricetta da almeno 3 ore (guasto, cambio del sito o rifiuto della ricetta)";
 /// Problemi diversi dello stesso tipo: per loro vale solo il limite sulla frase (una volta al giorno). Partono una
 /// volta sola per episodio, quindi il limite sul tipo li farebbe perdere.
-const A_PARTE: [&str; 4] = [PROLUNGATO, SENZA_SPOSTA, SPOSTA_NON_ASSOCIATO, ANTIBOT];
+const A_PARTE: [&str; 5] = [PROLUNGATO, SENZA_SPOSTA, SPOSTA_NON_ASSOCIATO, ANTIBOT, PORTALE_INSISTE];
 /// Una pagina senza il suo modulo si segnala se dura tanti secondi, con almeno tanti controlli falliti e nessuno
 /// che l'abbia letta.
 const GIU_DOPO: i64 = 30 * 60;
 const GIU_CONTROLLI: u32 = 2;
 /// Senza controlli falliti da tanto (computer in pausa) non si sa se e' lo stesso guasto: si riparte.
 const GIU_VECCHIO: i64 = 3 * 3600;
+/// Un errore detto dal portale di solito passa da se': si segnala solo se sulla stessa ricetta dura cosi'.
+const INSISTE_DOPO: i64 = 3 * 3600;
+const INSISTE_CONTROLLI: u32 = 4;
 
-/// Un guasto in corso di una pagina d'ingresso.
+/// Cosa dice l'esito di un controllo sulle pagine del portale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lettura {
+    /// Il motore ha capito la risposta.
+    Letta,
+    /// Una pagina che il motore non sa leggere.
+    NonRiconosciuta,
+    /// Un errore detto dal portale, o "Sposta" che non apre gli appuntamenti: conta solo se dura.
+    ErroreDelPortale,
+    /// Rete, sovraccarico, errori dell'app: non dice nulla (e non azzera i conteggi).
+    NonDice,
+}
+
+/// Un guasto in corso (di una pagina d'ingresso o di una ricetta).
 #[derive(Debug, Clone, Copy)]
 struct Giu {
     da: i64,
@@ -137,6 +156,21 @@ pub struct Segnalazione {
     /// Invii non riusciti per la rete.
     #[serde(default)]
     pub tentativi: u32,
+}
+
+/// Un controllo fallito in piu' dello stesso guasto: true quando e' da segnalare (una volta sola).
+fn dura<K: std::hash::Hash + Eq>(mappa: &mut HashMap<K, Giu>, chiave: K, ora: i64, dopo: i64, controlli: u32) -> bool {
+    let nuovo = Giu { da: ora, ultimo: ora, controlli: 0, detto: false };
+    let g = mappa.entry(chiave).or_insert(nuovo);
+    // anche con l'orologio tornato indietro si riparte da capo
+    if ora < g.ultimo || (!g.detto && ora - g.ultimo > GIU_VECCHIO) {
+        *g = nuovo;
+    }
+    g.ultimo = ora;
+    g.controlli = g.controlli.saturating_add(1);
+    let dire = !g.detto && g.controlli >= controlli && ora - g.da >= dopo;
+    g.detto |= dire;
+    dire
 }
 
 /// Cosa l'app ricorda delle segnalazioni, in chiaro (nessun dato personale) in `segnalazioni.json`.
@@ -405,6 +439,8 @@ pub struct Segnalazioni {
     inattese: AtomicU32,
     /// Le pagine d'ingresso ("elenco", "ricerca") senza modulo adesso. Solo in memoria.
     giu: Mutex<HashMap<&'static str, Giu>>,
+    /// Le ricette su cui il portale risponde con un errore, controllo dopo controllo.
+    insiste: Mutex<HashMap<u64, Giu>>,
 }
 
 impl Segnalazioni {
@@ -428,6 +464,7 @@ impl Segnalazioni {
             lavoro: Mutex::new(()),
             inattese: AtomicU32::new(0),
             giu: Mutex::new(HashMap::new()),
+            insiste: Mutex::new(HashMap::new()),
         };
         let panici: Vec<Segnalazione> = leggi(&s.file_panico);
         if s.file_panico.exists() {
@@ -526,33 +563,38 @@ impl Segnalazioni {
         self.accoda(Segnalazione { tipo, testo: testo.to_string(), rapporto, ts: adesso(), tentativi: 0 })
     }
 
-    /// L'esito di un controllo: true se e' la seconda pagina non riconosciuta di fila (allora si segnala).
-    pub fn controllo(&self, inattesa: bool) -> bool {
-        if !inattesa {
-            self.inattese.store(0, Ordering::SeqCst);
-            return false;
+    /// L'esito di un controllo di una ricetta: la frase da segnalare, se c'e'. Una pagina non riconosciuta alla
+    /// seconda di fila; un errore del portale solo se sulla stessa ricetta dura ore.
+    pub fn controllo(&self, ricetta: u64, lettura: Lettura, ora: i64) -> Option<&'static str> {
+        match lettura {
+            Lettura::Letta => {
+                self.inattese.store(0, Ordering::SeqCst);
+                blocca(&self.insiste).remove(&ricetta);
+                None
+            }
+            Lettura::NonRiconosciuta => {
+                let seconda = self.inattese.fetch_add(1, Ordering::SeqCst) + 1 >= 2;
+                if seconda {
+                    self.inattese.store(0, Ordering::SeqCst);
+                }
+                seconda.then_some(PORTALE)
+            }
+            Lettura::ErroreDelPortale => {
+                let mut insiste = blocca(&self.insiste);
+                // dopo ore senza questo errore e' un altro episodio, anche se il primo e' gia' stato segnalato
+                // (resta il limite di una volta al giorno)
+                if insiste.get(&ricetta).is_some_and(|g| ora - g.ultimo > GIU_VECCHIO) {
+                    insiste.remove(&ricetta);
+                }
+                dura(&mut insiste, ricetta, ora, INSISTE_DOPO, INSISTE_CONTROLLI).then_some(PORTALE_INSISTE)
+            }
+            Lettura::NonDice => None,
         }
-        if self.inattese.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
-            self.inattese.store(0, Ordering::SeqCst);
-            return true;
-        }
-        false
     }
 
     /// Un controllo in piu' senza il modulo di `pagina`: true quando il guasto e' da segnalare (una volta sola).
     pub fn pagina_giu(&self, pagina: &'static str, ora: i64) -> bool {
-        let mut giu = blocca(&self.giu);
-        let nuovo = Giu { da: ora, ultimo: ora, controlli: 0, detto: false };
-        let g = giu.entry(pagina).or_insert(nuovo);
-        // anche con l'orologio tornato indietro si riparte da capo
-        if ora < g.ultimo || (!g.detto && ora - g.ultimo > GIU_VECCHIO) {
-            *g = nuovo;
-        }
-        g.ultimo = ora;
-        g.controlli = g.controlli.saturating_add(1);
-        let dire = !g.detto && g.controlli >= GIU_CONTROLLI && ora - g.da >= GIU_DOPO;
-        g.detto |= dire;
-        dire
+        dura(&mut blocca(&self.giu), pagina, ora, GIU_DOPO, GIU_CONTROLLI)
     }
 
     /// Un controllo ha letto `pagina`: il suo guasto e' finito.
@@ -704,10 +746,10 @@ pub fn segnala(tipo: Tipo, testo: &str) {
     });
 }
 
-/// L'esito di un controllo: alla seconda pagina del portale non riconosciuta di fila, una segnalazione.
-pub fn controllo(inattesa: bool) {
-    if globali().is_some_and(|s| s.controllo(inattesa)) {
-        segnala(Tipo::Portale, PORTALE);
+/// L'esito di un controllo, per le segnalazioni sulle pagine del portale (vedi `Segnalazioni::controllo`).
+pub fn controllo(ricetta: u64, lettura: Lettura) {
+    if let Some(testo) = globali().and_then(|s| s.controllo(ricetta, lettura, adesso())) {
+        segnala(Tipo::Portale, testo);
     }
 }
 
@@ -1044,11 +1086,47 @@ mod test {
     fn pagina_non_riconosciuta_due_volte_di_fila() {
         let c = cartella("portale");
         let s = accese(&c);
-        assert!(!s.controllo(true));
-        assert!(!s.controllo(false)); // un controllo andato bene in mezzo azzera
-        assert!(!s.controllo(true));
-        assert!(s.controllo(true));
-        assert!(!s.controllo(true)); // si ricomincia a contare
+        let nuova = |l| s.controllo(1, l, ORA);
+        assert_eq!(nuova(Lettura::NonRiconosciuta), None);
+        assert_eq!(nuova(Lettura::Letta), None); // un controllo andato bene in mezzo azzera
+        assert_eq!(nuova(Lettura::NonRiconosciuta), None);
+        // un timeout o un errore del portale in mezzo non azzerano, come nel bot
+        assert_eq!(nuova(Lettura::NonDice), None);
+        assert_eq!(nuova(Lettura::ErroreDelPortale), None);
+        assert_eq!(nuova(Lettura::NonRiconosciuta), Some(PORTALE));
+        assert_eq!(nuova(Lettura::NonRiconosciuta), None); // si ricomincia a contare
+        fs::remove_dir_all(&c).unwrap();
+    }
+
+    #[test]
+    fn errore_del_portale_segnalato_solo_se_dura_sulla_stessa_ricetta() {
+        let c = cartella("insiste");
+        let s = accese(&c);
+        let errore = |r, dopo| s.controllo(r, Lettura::ErroreDelPortale, ORA + dopo);
+        // tre controlli in due ore non bastano, il quarto dopo tre ore si'; poi basta
+        for t in [0, 3600, 2 * 3600] {
+            assert_eq!(errore(1, t), None, "{t}");
+        }
+        // un'altra ricetta che va bene non chiude il guasto della prima
+        assert_eq!(s.controllo(2, Lettura::Letta, ORA + 2 * 3600), None);
+        assert_eq!(errore(1, INSISTE_DOPO), Some(PORTALE_INSISTE));
+        assert_eq!(errore(1, INSISTE_DOPO + 3600), None);
+        // dopo una lunga pausa e' un altro episodio, anche se il primo era gia' stato segnalato
+        let poi = INSISTE_DOPO + 3600 + GIU_VECCHIO + 1;
+        for t in [0, 3600, 2 * 3600] {
+            assert_eq!(errore(1, poi + t), None, "{t}");
+        }
+        assert_eq!(errore(1, poi + INSISTE_DOPO), Some(PORTALE_INSISTE));
+        // le ore da sole non bastano: servono i controlli
+        assert_eq!(errore(4, 0), None);
+        assert_eq!(errore(4, INSISTE_DOPO), None);
+        // tanti controlli in poco tempo non bastano
+        for t in 0..8 {
+            assert_eq!(errore(3, t * 600), None, "{t}");
+        }
+        // se la ricetta va bene si riparte da capo
+        assert_eq!(s.controllo(3, Lettura::Letta, ORA + 5000), None);
+        assert_eq!(errore(3, INSISTE_DOPO + 600), None);
         fs::remove_dir_all(&c).unwrap();
     }
 }

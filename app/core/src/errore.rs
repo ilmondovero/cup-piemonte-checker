@@ -36,6 +36,12 @@ pub enum Errore {
     Incerto(String),
 }
 
+/// Una risposta andata storta in un modo che non dice nulla sulle pagine.
+pub const RISPOSTA_ILLEGGIBILE: &str = "risposta inattesa del portale";
+/// Errori dell'app prima di parlare col portale.
+pub const CAMPI_NON_CODIFICABILI: &str = "campi non codificabili";
+pub const CLIENT_NON_DISPONIBILE: &str = "client HTTP non disponibile";
+
 impl Errore {
     /// Tutte le prenotazioni della ricetta sono state disdette: la ricetta si puo' prenotare di nuovo.
     pub fn solo_disdette(&self) -> bool {
@@ -64,6 +70,6 @@ impl From<reqwest::Error> for Errore {
         if e.is_connect() || e.is_request() || e.is_body() {
             return Errore::Sovraccarico("connessione non riuscita".into());
         }
-        Errore::Inattesa("risposta inattesa del portale".into())
+        Errore::Inattesa(RISPOSTA_ILLEGGIBILE.into())
     }
 }

@@ -162,6 +162,15 @@ def test_errore_generico_del_portale_non_rifiuta_la_ricetta(monkeypatch):
     assert not isinstance(e.value, c.NonTrovata)  # si riprova, niente pausa
 
 
+@pytest.mark.parametrize("msg, antibot", [("Completare il captcha", True), ("Sei un robot?", True),
+                                          ("PROSTATECTOMIA ROBOTICA non prenotabile online", False)])
+def test_captcha_chiesto_alla_ricerca(monkeypatch, msg, antibot):
+    con_portale(monkeypatch, [RICERCA], [xml(msg)])
+    with pytest.raises(c.CupError) as e:
+        c.nuova(CF, NRE)
+    assert isinstance(e.value, c.Antibot) == antibot
+
+
 def test_sposta_con_piu_prestazioni_resta_possibile(monkeypatch):
     due = APPUNTAMENTI.replace(carrello("ECOGRAFIA ADDOME COMPLETO"), carrello("ECOGRAFIA ADDOME", "VISITA"))
     con_portale(monkeypatch, [], [])

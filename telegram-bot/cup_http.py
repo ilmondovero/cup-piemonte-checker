@@ -628,7 +628,7 @@ class CupSession:
         if any(re.search(r"ricett|\bnre\b|codice fiscale|scadut|inesistent", e, re.I)
                and not re.search(r"disponibil|temporane|riprov|servizio|token|captcha", e, re.I) for e in errori):
             raise NonTrovata(errori[0])  # il portale rifiuta la ricetta (un disservizio invece si riprova)
-        if any(re.search(r"captcha|robot|verifica di sicurezza", e, re.I) for e in errori):
+        if any(re.search(r"captcha|\brobot\b|verifica di sicurezza", e, re.I) for e in errori):
             raise Antibot("Il portale chiede una verifica antibot alla Ricerca: " + errori[0])
         if errori:
             raise CupError("Il portale ha risposto: " + errori[0])  # altro (anche temporaneo): si riprova
