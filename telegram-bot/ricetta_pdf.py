@@ -11,7 +11,8 @@ LETTERE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _DISPARI = dict(zip("0123456789", [1, 0, 5, 7, 9, 13, 15, 17, 19, 21]))
 _DISPARI.update(zip(LETTERE, [1, 0, 5, 7, 9, 13, 15, 17, 19, 21, 2, 4, 18, 20, 11, 3, 6, 8, 12, 14, 10, 16, 22, 25, 24, 23]))
 _PARI = {**{c: i for i, c in enumerate("0123456789")}, **{c: i for i, c in enumerate(LETTERE)}}
-CF = r"[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]"
+_CIFRA = "[0-9LMNPQRSTUV]"  # omocodia: le cifre del codice fiscale possono diventare lettere
+CF = r"[A-Z]{6}%s{2}[A-Z]%s{2}[A-Z]%s{3}[A-Z]" % (_CIFRA, _CIFRA, _CIFRA)
 _UNA_ALLA_VOLTA = threading.Semaphore(1)  # il parsing e' Python puro e tiene il GIL: una lettura per volta
 
 

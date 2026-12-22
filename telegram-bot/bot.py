@@ -47,7 +47,7 @@ from store import REGISTRAZIONE, Store
 log = logging.getLogger("cupbot")
 
 TTL_OFFERTA = 20 * 60  # secondi: oltre, la sessione che tiene lo slot potrebbe essere scaduta
-DOPPIONE_AVVISO = 6 * 3600  # secondi tra due avvisi "prenotata due volte, non riesco a disdire"
+MAX_DOPPIONI = 15  # appuntamenti elencati (con il pulsante per disdirli) quando la ricetta e' prenotata piu' volte
 AVVISA_ERRORI = (3, 12, 40)  # un timeout isolato del portale e' normale: avvisa solo se continua
 ASSENZE_PAUSA = 3  # "nessuna prenotazione" di fila prima di sospendere: il portale a volte lo dice per errore
 MIN_INTERVALLO = 30  # minuti: ogni controllo tiene bloccata una data per un po'
@@ -89,6 +89,8 @@ SEGNALAZIONI_GIRO = 5  # segnalazioni urgenti mandate al massimo in un giro del 
 PAUSA_SEGNALAZIONI = 10 * 60  # secondi: Telegram non risponde, le segnalazioni aspettano tanto prima di riprovare
 PASSI_PRENOTAZIONE = ("riepilogo", "conferma")  # passi delle sole prenotazioni, rare: una pagina non riconosciuta basta
 BATTITO_MAX = 15 * 60  # secondi senza un giro del ciclo ne' una risposta del portale: il bot e' fermo
+# stati che riguardano una sola ricetta: non passano a quella che la sostituisce
+STATI_RICETTA = ("auto_sospesa", "assenze", "note", "doppioni")
 ICS_DURATA = timedelta(hours=1)  # durata dell'evento nel calendario: il portale non dice quanto dura la visita
 ICS_AVVISI = ("-P1D", "-PT2H")  # promemoria dell'evento: il giorno prima e due ore prima
 
@@ -135,7 +137,8 @@ PRIVACY = (
     "Questo bot controlla per te il portale CUP Piemonte (cup.isan.csi.it) e ti avvisa se si libera "
     "una data PRIMA della tua prenotazione. Se tocchi il pulsante che ti mando, sposta la prenotazione "
     "per te. Non sposta nulla senza un tuo tocco, a meno che tu non attivi la conferma automatica "
-    "(/auto). Non e' un servizio della Regione Piemonte o di CSI.\n\n"
+    "(/auto). Se la ricetta risulta prenotata piu' volte ti mando l'elenco e disdico solo l'appuntamento che "
+    "scegli e confermi: se non rispondi non disdico nulla. Non e' un servizio della Regione Piemonte o di CSI.\n\n"
     "Per funzionare deve conservare, per ogni ricetta che segui:\n"
     "• codice fiscale e numero della ricetta (NRE);\n"
     "• data, ora e luogo della prenotazione, e le date che ti ha gia' segnalato;\n"
@@ -1632,11 +1635,8 @@ class Bot:
             if res.get("cosa"):
                 p["attuale"]["cosa"] = res["cosa"]
             res["attuale"] = attuale_di(p)
-        if res.get("doppione"):
-            try:
-                self.risolvi_doppione(p, res["doppione"])
-            except Exception as e:
-                return self.errore_controllo(p, e, manuale)
+        if res.get("doppioni"):
+            self.avvisa_doppioni(p, res, manuale)
             return None
         att = res["attuale"]
         res["migliori"] = migliori(p, res)  # da qui in poi (avvisi, automatica, app) valgono solo queste
@@ -1877,64 +1877,125 @@ class Bot:
         self.scarta(p["id"])
         return self.prenota(p, slot, s["sessione"], libera=True, trovata=s["ts"])
 
-    def risolvi_doppione(self, p, visto=None):
-        """La ricetta ha due prenotazioni (il portale non ne ammette): si tiene la piu' vicina e si disdice la piu'
-        lontana, poi data, ora e luogo di entrambe all'utente. Se non si riesce, un avviso ogni DOPPIONE_AVVISO.
-        visto: il doppione appena letto dal controllo, che fa da prima lettura."""
-        chat = p["chat_id"]
+    def avvisa_doppioni(self, p, res, manuale=False):
+        """La stessa prestazione della ricetta e' prenotata in piu' appuntamenti: all'utente l'elenco con data e luogo e
+        un pulsante per ciascuno. Si disdice solo quello che sceglie e conferma; senza risposta, niente. L'avviso non si
+        ripete a ogni controllo: solo se compare un appuntamento nuovo, dopo una disdetta o con "Controlla ora"."""
+        chat, voci, ora = p["chat_id"], res["doppioni"], time.time()
+        self.scarta(p["id"])  # offerte e date di prima: finche' non sceglie non si cerca
+        for campo, chiudi in (("incerta", self.chiudi_incerta), ("disdetta_incerta", self.chiudi_disdetta_incerta)):
+            inc = p.get(campo) or {}
+            x = next((v for v in voci if (v.quando.isoformat(), v.luogo.key()) == (inc.get("quando"), inc.get("luogo"))), None)
+            if x:  # l'esito da verificare e' uno di questi appuntamenti: c'e'
+                chiudi(p, x)
+        att = res["attuale"] if res["attuale"].quando >= adesso() else voci[0]
+        if p.get("errori"):  # dopo errori di fila i controlli si erano diradati: di nuovo al ritmo normale
+            p["prossimo"] = min(p.get("prossimo") or float("inf"), ora + self.intervallo_di(chat) * 60)
+            self.salva(p, "prossimo")
+        p.pop("assenze", None)
+        cose = list(dict.fromkeys(x.cosa for x in voci))
+        elenco = "\n".join(f"{n}. 📅 {fmt(x.quando)}\n    📍 {x.luogo}" + (f"\n    🩺 {x.cosa}" if len(cose) > 1 else "")
+                           for n, x in enumerate(voci[:MAX_DOPPIONI], 1))
+        p.update(errori=0, attuale=pren_to_dict(att), viste=[],
+                 ultimo={"ts": ora, "testo": f"Prenotata {len(voci)} volte:\n{elenco}"},
+                 riassunto={"ts": ora, "doppioni": len(voci), "viste": 0, "area": 0, "migliori": 0, "estesa": False,
+                            "prima_area": ""})
+        self.salva(p, "errori", "assenze", "attuale", "viste", "ultimo", "riassunto")
+        self.fissa_prima(p)
+        log.info("controllo %s/%s: prenotata %d volte", uid(chat), p["id"], len(voci))
+        gia = {(v["quando"], pren_from_dict(v).luogo.key()) for v in (p.get("doppioni") or {}).get("voci", [])}
+        if manuale or not {(x.quando.isoformat(), x.luogo.key()) for x in voci} <= gia:
+            token = secrets.token_hex(4)
+            righe = [[{"text": f"🗑 Disdici {n}: {fmt(x.quando)}, {titolo(x.luogo.sede)}"[:60],
+                       "callback_data": f"dd:{p['id']}:{token}:{n - 1}"}] for n, x in enumerate(voci[:MAX_DOPPIONI], 1)]
+            righe.append([{"text": "Non disdire nulla", "callback_data": f"dn:{p['id']}"}])
+            altri = f"\n… e altri {len(voci) - MAX_DOPPIONI}" if len(voci) > MAX_DOPPIONI else ""
+            if self.dire(p, f"⚠️ Questa ricetta risulta prenotata {len(voci)} volte:\n🩺 {' + '.join(cose)}\n\n{elenco}{altri}\n\n"
+                            "Se vuoi disdirne uno, toccalo qui sotto: ti chiedo conferma. Se non rispondi non disdico "
+                            "nulla. Finché ce n'è più di uno non cerco altre date.", righe):
+                # solo se l'avviso e' arrivato: altrimenti ci riprova il controllo dopo
+                p["doppioni"] = {"token": token, "voci": [pren_to_dict(x) for x in voci]}
+                self.salva(p, "doppioni")
+        self.aggiorna_pannello(chat)
+
+    def doppione_scelto(self, p, token, indice):
+        """L'appuntamento numero `indice` dell'ultimo elenco di doppioni mandato, o None (e lo dice)."""
+        d = p.get("doppioni") or {}
+        if (p["stato"] not in ("attivo", "pausa") or not token or d.get("token") != token or not indice.isdecimal()
+                or int(indice) >= len(d["voci"])):
+            self.dire(p, "Questo elenco non è più valido: tocca 🔄 Controlla ora per quello nuovo. Non ho disdetto nulla.")
+            return None
+        return pren_from_dict(d["voci"][int(indice)])
+
+    def chiedi_conferma_doppione(self, p, token, indice):
+        x = self.doppione_scelto(p, token, indice)
+        if x:
+            self.dire(p, f"Disdico questo appuntamento di {self.nome(p)}?\n\n🩺 {x.cosa}\n📅 {fmt(x.quando)}\n📍 {x.luogo}\n🗺 "
+                         f"{maps_url(x.luogo)}\n\nIl CUP lo libera e non si torna indietro. Gli altri restano.",
+                      [[{"text": "✅ Sì, disdici", "callback_data": f"ds:{p['id']}:{token}:{indice}"},
+                        {"text": "No", "callback_data": f"dn:{p['id']}"}]])
+
+    def disdici_doppione(self, p, token, indice):
+        """Disdice l'appuntamento che l'utente ha scelto e confermato. Ritorna "ok", "fallita" o "incerta"."""
+        x = self.doppione_scelto(p, token, indice)
+        if not x:
+            return "fallita"
+        chat, dove = p["chat_id"], f"📅 {fmt(x.quando)}\n📍 {x.luogo}"
+        # l'elenco vale per una disdetta sola: se ne restano altri, il prossimo controllo ne manda uno aggiornato
+        p.pop("doppioni")
+        self.salva(p, "doppioni")
         self.scarta(p["id"])
+        self.dire(p, f"Disdico:\n{dove}…")
         try:
-            esito = self.portale(cup_http.elimina_doppione, p["cf"], p["nre"], dry_run=self.prova, pid=p["id"],
-                                 paziente=True, visto=visto)
+            restano = self.portale(cup_http.disdici_doppione, p["cf"], p["nre"], x.quando, x.luogo, dry_run=self.prova,
+                                   pid=p["id"], paziente=True)
         except (cup_http.CupError, requests.RequestException) as e:
             incerta = "Disdetta inviata" in str(e)
+            self.dire(p, ("🚨 " if incerta else "❌ Non disdetta: ") + cup_http.descrivi(e) +
+                      ("\nCome è andata te lo dice il prossimo controllo: se l'appuntamento c'è ancora ti rimando l'elenco."
+                       if incerta else "\nGli appuntamenti restano com'erano: te li rielenco al prossimo controllo."))
             if incerta:
-                self.sospendi_auto(p)
                 self.alert_admin(f"Esito incerto dopo la disdetta di un doppione per {uid(chat)}")
-            if incerta or time.time() - p.get("doppione_avvisato", 0) > DOPPIONE_AVVISO:
-                p["doppione_avvisato"] = time.time()
-                self.salva(p, "doppione_avvisato")
-                self.dire(p, ("🚨 " if incerta else "⚠️ ") + "Questa ricetta risulta prenotata due volte e non sono "
-                             f"riuscito a disdire quella più lontana: {cup_http.descrivi(e)}\nControlla su "
-                             f"{cup_http.LISTA_URL} o al {cup_http.CALL_CENTER} e disdici quella più lontana.")
-            log.info("doppione %s/%s non risolto%s: %s", uid(chat), p["id"], " (esito incerto)" if incerta else "",
+                if p.get("auto"):  # nessuna verifica la riaccenderebbe: la riattiva l'utente
+                    p["auto"] = None
+                    self.salva(p, "auto")
+                    self.dire(p, "Per sicurezza ho disattivato la conferma automatica: riattivala tu con /auto.")
+            log.info("doppione %s/%s non disdetto%s: %s", uid(chat), p["id"], " (esito incerto)" if incerta else "",
                      type(e).__name__)
             return "incerta" if incerta else "fallita"
-        if not esito:
-            return None
-        tenuta, disdetta = esito
         if self.prova:
-            self.dire(p, "🧪 Prova: due prenotazioni, mi fermo al dialogo di conferma senza disdire.")
+            self.dire(p, "🧪 Prova: arrivato al dialogo di conferma, non ho disdetto.")
             return "ok"
-        p["attuale"] = pren_to_dict(tenuta)
-        p.pop("doppione_avvisato", None)
-        p.update(notificati={}, ignorati=[], tentati_auto=[])
-        self.salva(p, "attuale", "doppione_avvisato", "notificati", "ignorati", "tentati_auto")
-        log.info("doppione %s/%s risolto", uid(chat), p["id"])
-        self.dire(p, "✅ Questa ricetta risultava prenotata due volte: ho tenuto la più vicina e disdetto l'altra.\n\n"
-                     f"Tenuta:\n📅 {fmt(tenuta.quando)}\n📍 {tenuta.luogo}\n🗺 {maps_url(tenuta.luogo)}\n\n"
-                     f"Disdetta:\n📅 {fmt(disdetta.quando)}\n📍 {disdetta.luogo}")
+        att = attuale_di(p)
+        if not att or (att.quando, att.luogo.key()) == (x.quando, x.luogo.key()):
+            p["attuale"] = pren_to_dict(restano[0])
+        p.update(notificati={}, ignorati=[], tentati_auto=[], prossimo=time.time())
+        self.salva(p, "attuale", "notificati", "ignorati", "tentati_auto", "prossimo")
+        log.info("doppione %s/%s disdetto dall'utente", uid(chat), p["id"])
+        self.dire(p, f"✅ Disdetta:\n{dove}\n\nResta prenotata:\n" +
+                  "\n".join(f"📅 {fmt(r.quando)}\n📍 {r.luogo}\n🗺 {maps_url(r.luogo)}" for r in restano[:MAX_DOPPIONI]))
         self.aggiorna_pannello(chat)
         return "ok"
 
-    def disdici(self, p, attuale_vista=""):
-        """Disdice la prenotazione di p, quella che l'utente aveva sullo schermo (attuale_vista, ISO) quando ha
-        confermato. Ritorna "ok", "fallita" o "incerta" (disdetta inviata ma esito non verificato). Dopo la
+    def disdici(self, p, attuale_vista="", luogo_visto=""):
+        """Disdice la prenotazione di p, quella che l'utente aveva sullo schermo (attuale_vista, ISO, e luogo_visto,
+        Luogo.key()) quando ha confermato. Ritorna "ok", "fallita" o "incerta" (disdetta inviata ma esito non verificato). Dopo la
         disdetta la ricetta torna "da prenotare" e in pausa: niente prenotazione automatica al posto della
         disdetta, riprende solo quando l'utente la riattiva."""
         att = attuale_di(p)
         if p.get("disdetta_incerta"):
             self.dire(p, "C'è già una disdetta da verificare: riprendi i controlli e aspetta l'esito prima di riprovare.")
             return "fallita"
-        if da_prenotare(p) or not att or att.quando.isoformat() != attuale_vista:
+        if da_prenotare(p) or not att or (att.quando.isoformat(), att.luogo.key()) != (attuale_vista, luogo_visto):
             self.dire(p, "La prenotazione è cambiata nel frattempo: riapri la ricetta e riprova.")
             return "fallita"
         dove = f"📅 {fmt(att.quando)}\n📍 {att.luogo}\n🗺 {maps_url(att.luogo)}"
         self.scarta(p["id"])  # un'offerta aperta riguarda una prenotazione che sta per sparire
         self.dire(p, f"Disdico la prenotazione:\n{dove}…")
+        restano = []  # gli altri appuntamenti della ricetta (sedute, doppioni)
         try:
-            self.portale(cup_http.disdici, p["cf"], p["nre"], att.quando, dry_run=self.prova, pid=p["id"],
-                         paziente=True)
+            self.portale(cup_http.disdici, p["cf"], p["nre"], att.quando, dry_run=self.prova, luogo=att.luogo,
+                         restano=restano, pid=p["id"], paziente=True)
         except (cup_http.CupError, requests.RequestException) as e:
             incerta = "Disdetta inviata" in str(e)
             self.dire(p, ("🚨 " if incerta else "❌ Non disdetta: ") + cup_http.descrivi(e) +
@@ -1955,15 +2016,23 @@ class Bot:
         if self.prova:
             self.dire(p, "🧪 Prova: arrivato al dialogo di conferma, non ho disdetto.")
             return "ok"
-        togli = self.dopo_disdetta(p, att)
+        togli = self.dopo_disdetta(p, att, restano)
         log.info("disdetta %s/%s riuscita", uid(p["chat_id"]), p["id"])
+        if restano:
+            self.dire(p, f"✅ Prenotazione disdetta:\n{dove}\n\nResta prenotata:\n" +
+                      "\n".join(f"📅 {fmt(x.quando)}\n📍 {x.luogo}" for x in restano[:MAX_DOPPIONI]) +
+                      "\n\nI controlli di questa ricetta sono in pausa e la conferma automatica è spenta. Per farli "
+                      "ripartire: ▶️ Riprendi." + togli)
+            self.aggiorna_pannello(p["chat_id"])
+            return "ok"
         self.dire(p, f"✅ Prenotazione disdetta:\n{dove}\n\nI controlli di questa ricetta sono in pausa e la conferma "
                      "automatica è spenta. Per prenotare di nuovo: ▶️ Riprendi." + togli)
         self.aggiorna_pannello(p["chat_id"])
         return "ok"
 
-    def dopo_disdetta(self, p, att):
-        """La prenotazione att non c'e' piu': la ricetta torna da prenotare e in pausa. Un p["incerta"] di una
+    def dopo_disdetta(self, p, att, restano=()):
+        """La prenotazione att non c'e' piu': la ricetta va in pausa e torna da prenotare, o segue il primo degli
+        altri appuntamenti se ne ha (restano). Un p["incerta"] di una
         conferma precedente resta: la chiude il primo controllo che legge il portale. Ritorna la riga da
         aggiungere al messaggio se l'evento era stato scaricato con /calendario ("" se no)."""
         togli = (f"\n\n🗓 Cancella dal calendario del telefono l'evento del {fmt(att.quando)}: la visita non c'è più."
@@ -1971,10 +2040,15 @@ class Bot:
         p["attuale"] = senza_prenotazione(att.cosa)
         p.update(da_prenotare=True, stato="pausa", pausa_da=time.time(), libera=True, auto=None, notificati={},
                  ignorati=[], tentati_auto=[])
+        if restano:
+            p["attuale"] = pren_to_dict(restano[0])
+            p.pop("da_prenotare")
+        p.pop("doppioni", None)  # l'elenco mandato non vale piu': il prossimo controllo ne manda uno aggiornato
         p.pop("disdetta_incerta", None)
+        p.pop("auto_sospesa", None)  # spenta davvero: la verifica di una conferma di prima non la riaccende
         p.pop("note", None)
         self.salva(p, "attuale", "da_prenotare", "stato", "pausa_da", "libera", "auto", "notificati", "ignorati",
-                   "tentati_auto", "disdetta_incerta", "note", "ics")
+                   "tentati_auto", "disdetta_incerta", "auto_sospesa", "note", "ics", "doppioni")
         return togli
 
     def chiudi_disdetta_incerta(self, p, att):
@@ -1984,13 +2058,16 @@ class Bot:
         if not inc:
             return False
         p.pop("disdetta_incerta")
-        self.salva(p, "disdetta_incerta")
+        # chi voleva disdire non deve ritrovarsi l'appuntamento spostato da solo: l'automatica la riaccende lui
+        spenta = p.pop("auto_sospesa", None) and not p.get("auto")
+        self.salva(p, "disdetta_incerta", "auto_sospesa")
+        coda = "\n\n⚡ La conferma automatica resta spenta: riattivala con /auto se vuoi." if spenta else ""
         if att.quando.isoformat() == inc["quando"] and att.luogo.key() == inc["luogo"]:
             self.dire(p, descrivi_prenotazione(att, "ℹ️ Verificato: la disdetta di prima non è andata a buon fine, "
-                                                    "la prenotazione resta"))
+                                                    "la prenotazione resta") + coda)
         else:  # la prenotazione e' un'altra: la vecchia non c'e' piu'
             self.dire(p, descrivi_prenotazione(att, "ℹ️ Verificato: la prenotazione che volevi disdire non c'è più. "
-                                                    "Ora risulta"))
+                                                    "Ora risulta") + coda)
         log.info("disdetta incerta %s/%s verificata", uid(p["chat_id"]), p["id"])
         return True
 
@@ -2147,8 +2224,7 @@ class Bot:
             for dato in (p.get("cf"), p.get("nre")):
                 motivo = motivo.replace(dato, "***") if dato else motivo
             # anche se il portale li riscrive a modo suo: qualunque cosa abbia la forma di un CF o di un NRE
-            motivo = re.sub(r"\b(?:[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]|(?=[A-Z]*\d)[0-9A-Z]{15})\b", "***",
-                            motivo, flags=re.I)
+            motivo = impronte.NRE_RE.sub("***", impronte.CF_RE.sub("***", motivo))
             log.info("prenotazione %s/%s fallita: %s%s: %s", uid(chat), p["id"], type(e).__name__,
                      " (esito incerto)" if urgente else "", motivo)
             return "incerta" if urgente else "fallita"
@@ -2285,6 +2361,9 @@ class Bot:
             self.salva(p, "auto", "auto_sospesa")
             self.dire(p, "Per sicurezza ho disattivato la conferma automatica. Se la verifica mostra che non è "
                          "cambiato niente la riattivo da solo; altrimenti riattivala tu con /auto.")
+        elif p.get("auto_sospesa") and not p.get("incerta"):  # resto di un episodio chiuso: ora l'automatica e' spenta
+            p.pop("auto_sospesa")
+            self.salva(p, "auto_sospesa")
 
     def ripristina_auto(self, p):
         """Dopo un esito incerto verificato "non fatto": la conferma automatica che l'utente aveva acceso torna
@@ -2299,12 +2378,18 @@ class Bot:
 
     # --- registrazione di una pratica ---------------------------------------------------
     def chiedi_cf(self, p, domanda=True):
+        # se poi la ricetta riscritta e' la stessa, ricevi_nre rimette questi stati: un esito incerto blocca una
+        # seconda prenotazione. Dopo una ricerca fallita si ripassa di qui senza nre: vale quello gia' messo da parte
+        if p.get("nre"):
+            p["da_modifica"] = {k: p[k] for k in ("nre", "incerta", "disdetta_incerta", *STATI_RICETTA) if k in p}
         p.pop("nre", None)  # la coppia CF+NRE si riforma solo a ricerca riuscita
         p.pop("attende_comune", None)
         p.pop("viste", None)  # le date e le sedi trovate erano della ricetta vecchia
         p.pop("luoghi", None)
         p.pop("incerta", None)  # l'esito incerto era della ricetta vecchia
         p.pop("disdetta_incerta", None)
+        for k in STATI_RICETTA:
+            p.pop(k, None)
         p.pop("ics", None)  # l'evento nel calendario e' della ricetta vecchia
         p.pop("non_trovata", None)
         p.pop("senza_sposta", None)
@@ -2316,6 +2401,17 @@ class Bot:
         if domanda:
             self.send(p["chat_id"], "Mandami il codice fiscale della persona a cui e' intestata la ricetta "
                                     "(16 caratteri, come sul promemoria). Oppure mandami il promemoria in PDF.")
+
+    def esiti_da_parte(self, nre, pid=None):
+        """Gli esiti incerti di questa ricetta messi da parte da un /modifica non finito di un'altra pratica: chi la
+        aggiunge di nuovo li eredita, perche' bloccano una seconda prenotazione finche' il portale non e' verificato."""
+        for x in self.store.tutte():
+            vecchia = x.get("da_modifica") or {}
+            if x["id"] != pid and vecchia.get("nre") == nre:
+                esiti = {k: vecchia[k] for k in ("incerta", "disdetta_incerta") if k in vecchia}
+                if esiti:
+                    return esiti
+        return {}
 
     def ricevi_cf(self, p, testo):
         cf = "".join(testo.split()).upper()
@@ -2359,6 +2455,8 @@ class Bot:
         attuale = pren_to_dict(att) if att else senza_prenotazione(cosa)
         # i contatti si chiedono una volta per ricetta: dopo /modifica non si richiedono (si cambiano con /contatti)
         chiedi = not p.get("contatti_chiesti")
+        vecchia = p.pop("da_modifica", None) or {}
+        p.update(vecchia if vecchia.get("nre") == nre else self.esiti_da_parte(nre, p["id"]))
         p.update(nre=nre, prima=prima_con(p, attuale), attuale=attuale,
                  stato="email" if chiedi else "nome" if altre and not p.get("nome") else "sede")
         if chiedi:
@@ -2582,6 +2680,10 @@ class Bot:
         comune = " ".join(testo.split()).upper()
         if not COMUNE_RE.match(comune):
             self.send(p["chat_id"], "Scrivi solo il nome del comune, per esempio: Torino.")
+            return
+        if not cup_http.comune_noto(comune, p.get("luoghi", [])):
+            self.send(p["chat_id"], f"Non trovo «{titolo(comune)}» tra i comuni del Piemonte: controlla come è scritto "
+                                    "e riscrivilo.")
             return
         self.imposta_zona(p, {"tipo": "comune", "valore": comune})
 
@@ -2887,6 +2989,9 @@ class Bot:
         ora = orario(r["ts"]).strftime("%H:%M")
         if r.get("errore"):
             return f"⏱ {ora} · il portale non ha risposto, riprovo da solo"
+        if r.get("doppioni"):
+            return (f"⏱ {ora} · ⚠️ prenotata {r['doppioni']} volte: non cerco date. Tocca 🔄 Controlla ora per scegliere "
+                    "in chat quale disdire")
         if r.get("senza_sposta"):
             return f"⏱ {ora} · prenotazione letta, ma non trovo il pulsante «Sposta»"
         att, zona = attuale_di(p), zona_di(p)
@@ -3319,7 +3424,8 @@ class Bot:
             attiva = int(parts[2]) > 0
             fissa_calendario(p)
             p["auto"] = {"on": True} if attiva else None
-            self.salva(p, "auto", "calendario", "giorni_ok")
+            p.pop("auto_sospesa", None)  # vale la scelta di adesso, non quella di prima di un esito incerto
+            self.salva(p, "auto", "auto_sospesa", "calendario", "giorni_ok")
             if attiva:
                 self.dire(p, ("⚡ Conferma automatica attiva: prenoto da solo la prima data libera dove cerchi.\n"
                               if da_prenotare(p) else
@@ -3355,6 +3461,14 @@ class Bot:
         elif kind == "vn":
             togli_pulsanti()
             self.dire(p, "Va bene, non prenoto.")
+        elif kind == "dd" and len(parts) == 4:  # un appuntamento dell'elenco dei doppioni: prima la conferma
+            self.chiedi_conferma_doppione(p, parts[2], parts[3])
+        elif kind == "ds" and len(parts) == 4:
+            togli_pulsanti()  # niente doppi tocchi
+            self.disdici_doppione(p, parts[2], parts[3])
+        elif kind == "dn":
+            togli_pulsanti()
+            self.dire(p, "Va bene, non disdico nulla.")
 
     def on_offerta(self, p, parts, togli_pulsanti):
         togli_pulsanti()  # niente doppi tocchi
@@ -3426,17 +3540,18 @@ class Bot:
         nuovi = {"cf": cf, "nre": nre, "attuale": pren_to_dict(att) if att else senza_prenotazione(cosa),
                  "da_prenotare": not att, "auto": None, "notificati": {}, "ignorati": [],
                  "tentati_auto": [], "creato": time.time(), "errori": 0}
+        esiti = self.esiti_da_parte(nre, pid)
         try:
             if modo == "nuova":
                 p = {"chat_id": chat, "stato": "sede", "prossimo": 0, "nome": nome, **nuovi, "guida": True,
-                     "prima": prima_con({}, nuovi["attuale"]), **contatti_di(contatti or {}),
+                     "prima": prima_con({}, nuovi["attuale"]), **contatti_di(contatti or {}), **esiti,
                      "contatti_chiesti": True}  # nel modulo dell'app c'erano i campi
                 if consenso:
                     p["consenso_ts"] = ora
                 self.store.save(p)  # "sede": l'app chiede subito dove cercare, poi diventa attiva
             else:
                 def cambia(f):
-                    z, vecchia = zona_di(f), attuale_di(f)
+                    z, vecchia, stessa = zona_di(f), attuale_di(f), f.get("nre") == nre
                     z.pop("escludi", None)  # le escluse restano in f["escluse"], non dentro la zona
                     if z["tipo"] in ("sede", "comune", "provincia") and not z["valore"] and vecchia:
                         # la zona era "quella della prenotazione": con la ricetta nuova vale quella di prima
@@ -3444,11 +3559,14 @@ class Bot:
                                        "provincia": cup_http.provincia(vecchia.luogo)}[z["tipo"]]
                     if not att and z["tipo"] not in ("tutte", "comuni", "sedi") and not z["valore"]:
                         z = {"tipo": "tutte", "valore": ""}  # senza prenotazione non c'e' una sede da cui ricavarla
-                    f.update(nuovi, zona=z, prima=prima_con(f, nuovi["attuale"], stessa=f.get("nre") == nre))
+                    f.update(nuovi, zona=z, prima=prima_con(f, nuovi["attuale"], stessa=stessa))
                     f.pop("guida", None)
                     for k in ("libera", "viste", "storico", "riassunto", "ultimo", "luoghi", "ics", "non_trovata",
-                              "senza_sposta", "senza_sposta_avviso"):
+                              "senza_sposta", "senza_sposta_avviso",
+                              # la stessa ricetta reinserita li tiene: un esito incerto blocca una seconda prenotazione
+                              *(() if stessa else ("incerta", "disdetta_incerta", *STATI_RICETTA))):
                         f.pop(k, None)
+                    f.update(esiti)
                 p = self.store.modifica(pid, cambia)
                 self.scarta(pid)
         except storemod.GiaRegistrata:

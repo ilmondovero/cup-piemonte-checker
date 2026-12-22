@@ -350,6 +350,9 @@ class App:
             comune = " ".join(dati.get("comune", "").split()).upper()
             if not botmod.COMUNE_RE.match(comune):
                 raise Richiesta(400, "Scrivi il nome del comune, per esempio: Torino.")
+            if not cup_http.comune_noto(comune, p.get("luoghi", [])):
+                raise Richiesta(400, f"Non trovo «{botmod.titolo(comune)}» tra i comuni del Piemonte: controlla come è "
+                                     "scritto.")
             zona = {"tipo": "comune", "valore": comune}
         elif tipo == "cintura":
             zona = {"tipo": "comuni", "valore": list(cup_http.CINTURA_TORINO)}
@@ -429,6 +432,7 @@ class App:
         def imposta(f):
             botmod.fissa_calendario(f)  # i giorni minimi di prima restano nel calendario
             f["auto"] = {"on": True} if attiva else None
+            f.pop("auto_sospesa", None)  # vale la scelta di adesso, non quella di prima di un esito incerto
             if f.get("guida"):  # ultimo passo del percorso guidato: da qui parte il primo controllo
                 if f["stato"] == "sede":
                     if not f.get("zona"):
@@ -585,10 +589,11 @@ class App:
 
     def azione_disdici(self, chat, p, dati):
         att = botmod.attuale_di(p)
-        if botmod.da_prenotare(p) or not att or dati.get("att", "") != att.quando.isoformat():
+        if botmod.da_prenotare(p) or not att or dati.get("att", "") != att.quando.isoformat() \
+                or dati.get("luogo", "") != att.luogo.key():
             raise Richiesta(409, "La prenotazione è cambiata: riapri la ricetta e riprova.")
-        # la data che l'utente ha confermato viaggia con la richiesta: il bot disdice solo quella
-        self._in_coda("disdici", chat, p["id"], att.quando.isoformat())
+        # la data e il luogo che l'utente ha confermato viaggiano con la richiesta: il bot disdice solo quella
+        self._in_coda("disdici", chat, p["id"], att.quando.isoformat(), att.luogo.key())
         return f"{self.bot.nome(p)}: sto disdicendo la prenotazione, ti scrivo nel bot l'esito."
 
     def azione_nome(self, chat, p, dati):
@@ -1536,6 +1541,7 @@ class App:
   nuovo la riprendi tu.</p>
 <form action="/ui/r/{p['id']}/disdici" method="post" data-conferma="{e(conferma)}">
   <input type="hidden" name="att" value="{e(att.quando.isoformat())}">
+  <input type="hidden" name="luogo" value="{e(att.luogo.key())}">
   <button class="pericolo">Disdici questa prenotazione</button>
 </form>
 """

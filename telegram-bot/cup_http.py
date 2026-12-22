@@ -90,7 +90,8 @@ MESI = {m: i for i, m in enumerate(
 DATE_RE = re.compile(
     r"(?:luned|marted|mercoled|gioved|venerd|sabato|domenica)\S*\s+(\d{1,2})\s+(%s)\s+(\d{4})\s*alle ore\s*(\d{1,2}):(\d{2})"
     % "|".join(MESI), re.I)
-CF_RE = re.compile(r"^[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]$")
+_CIFRA = "[0-9LMNPQRSTUV]"  # omocodia: le cifre del codice fiscale possono diventare lettere
+CF_RE = re.compile(r"^[A-Z]{6}%s{2}[A-Z]%s{2}[A-Z]%s{3}[A-Z]$" % (_CIFRA, _CIFRA, _CIFRA))
 NRE_RE = re.compile(r"^[0-9A-Z]{15}$")
 
 
@@ -999,6 +1000,13 @@ def elenco_comuni(nomi):
     return ok, ignoti
 
 
+def comune_noto(nome, luoghi=()):
+    """Un comune del Piemonte, o uno che il portale ha mostrato per la ricetta (luoghi: p["luoghi"]). Con un nome
+    sbagliato nessuna sede andrebbe mai bene, e la ricerca resterebbe muta senza un errore."""
+    k = _chiave_comune(nome)
+    return k in NOMI_COMUNI or bool(k) and any(_chiave_comune(x.get("comune", "")) == k for x in luoghi)
+
+
 def e_cintura(elenco):
     return {_chiave_comune(x) for x in elenco} == {_chiave_comune(x) for x in CINTURA_TORINO}
 
@@ -1120,9 +1128,9 @@ def check(cf, nre, zona="sede"):
     La sessione tiene lo slot proposto: se c'e' una data migliore la prenotazione deve continuare li'."""
     cup = CupSession(cf, nre)
     att = cup.attuale()
-    doppio = doppione(cup.prenotate)
-    if doppio and cup.n_prenotate == len(cup.prenotate):  # due prenotazioni: prima si sistema, poi si cerca
-        return {"attuale": att, "slots": [], "sessione": cup, "migliori": [], "doppione": doppio}
+    doppi = doppioni(cup.prenotate)
+    if doppi and cup.n_prenotate == len(cup.prenotate):  # prenotata piu' volte: prima sceglie l'utente, poi si cerca
+        return {"attuale": att, "slots": [], "sessione": cup, "migliori": [], "doppioni": doppi}
     try:
         slots = cup.alternative(estendi=estensioni(zona))
     except SenzaSposta as e:  # la prenotazione si legge lo stesso: si aggiorna quella, senza date
@@ -1132,50 +1140,36 @@ def check(cf, nre, zona="sede"):
             "migliori": [x for x in slots if candidata(x, att, zona)]}
 
 
-def doppione(prenotate):
-    """(da tenere, da disdire) se la stessa prestazione e' prenotata in due appuntamenti diversi (data o luogo): si
-    tiene il piu' vicino e si disdice il piu' lontano. None se non c'e' un doppione. Righe con prestazioni
-    diverse nello stesso appuntamento, o la stessa prestazione ripetuta nello stesso appuntamento (quantita'
-    maggiore di uno), non sono doppioni. Le righe gia' passate (che il portale non ha ancora segnato erogate)
-    non contano: non si disdice mai l'appuntamento futuro per tenere uno trascorso."""
+def doppioni(prenotate):
+    """Gli appuntamenti futuri (Prenotazione, dal piu' vicino, uno per data e luogo) della stessa prestazione prenotata
+    in due o piu' appuntamenti diversi; [] se non ce ne sono. Righe con prestazioni diverse, o la stessa prestazione
+    ripetuta nello stesso appuntamento (quantita' maggiore di uno), non sono doppioni. Le righe gia' passate (che il
+    portale non ha ancora segnato erogate) non contano: non si propone di disdire l'unico appuntamento futuro."""
     adesso = datetime.now(ZoneInfo("Europe/Rome")).replace(tzinfo=None)
     gruppi = collections.defaultdict(list)
     for x in prenotate:
         if _norm(x.cosa) and x.quando >= adesso:
             gruppi[_norm(x.cosa)].append(x)
-    trovati = []
+    trovati = {}
     for righe in gruppi.values():
-        diversi = {(x.quando, x.luogo.key()) for x in righe}
-        if len(diversi) > 1:
-            ordinati = sorted(righe, key=lambda x: x.quando)
-            trovati.append((ordinati[0], ordinati[-1]))
-    return max(trovati, key=lambda t: t[1].quando) if trovati else None
+        if len({(x.quando, x.luogo.key()) for x in righe}) > 1:
+            for x in righe:
+                trovati.setdefault((x.quando, x.luogo.key()), x)
+    return sorted(trovati.values(), key=lambda x: (x.quando, x.luogo.key()))
 
 
-def elimina_doppione(cf, nre, dry_run=True, fase=None, visto=None):
-    """Se la ricetta ha due prenotazioni disdice la piu' lontana. Il doppione deve risultare uguale in due
-    letture con sessioni diverse (il portale a volte sbaglia): altrimenti non si disdice nulla. Ritorna
-    (prenotazione tenuta, prenotazione disdetta), o None se non c'e' un doppione. CupError se qualcosa non torna;
-    "Disdetta inviata" nel messaggio: esito incerto.
-    visto: il doppione appena letto da check() (gia' con tutte le righe leggibili): e' la prima lettura, e la
-    seconda sessione serve anche per la disdetta, cosi' il portale vede una sola sessione in piu'."""
-    if visto:
-        d1 = visto
-    else:
-        prima = CupSession(cf, nre)
-        prima.attuale()
-        d1 = doppione(prima.prenotate)
-        if not d1 or prima.n_prenotate != len(prima.prenotate):
-            return None
-    time.sleep(3)
-    seconda = CupSession(cf, nre)
-    seconda.attuale()
-    d2 = doppione(seconda.prenotate)
-    chiave = lambda d: [(x.quando, x.luogo.key(), _norm(x.cosa)) for x in d] if d else None  # noqa: E731
-    if chiave(d1) != chiave(d2) or seconda.n_prenotate != len(seconda.prenotate):
-        raise CupError("Le due letture dell'elenco non concordano: non disdico")
-    disdici(cf, nre, d1[1].quando, dry_run=dry_run, fase=fase, luogo=d1[1].luogo, cup=seconda)
-    return d1
+def disdici_doppione(cf, nre, quando, luogo, dry_run=True):
+    """Disdice l'appuntamento (data e luogo) che l'utente ha scelto tra i doppioni. L'elenco si rilegge con una
+    sessione nuova: se quell'appuntamento non e' piu' un doppione (e' sparito, o e' rimasto l'unico) non si disdice.
+    Ritorna i doppioni che restano. CupError se qualcosa non torna; "Disdetta inviata" nel messaggio: esito incerto."""
+    cup = CupSession(cf, nre)
+    cup.attuale()
+    adesso_ci_sono = doppioni(cup.prenotate)
+    restano = [x for x in adesso_ci_sono if (x.quando, x.luogo.key()) != (quando, luogo.key())]
+    if cup.n_prenotate != len(cup.prenotate) or len(restano) != len(adesso_ci_sono) - 1:
+        raise CupError("L'elenco delle prenotazioni e' cambiato: non disdico")
+    disdici(cf, nre, quando, dry_run=dry_run, luogo=luogo, cup=cup)
+    return restano
 
 
 def nuova(cf, nre):
@@ -1492,11 +1486,12 @@ def _prenota(cf, nre, slot, sessione, zona, dry_run, libera, nuova, tappa, calen
                    f"Controlla subito su {LISTA_URL} o al {CALL_CENTER}.")
 
 
-def disdici(cf, nre, quando, dry_run=True, fase=None, luogo=None, cup=None):
+def disdici(cf, nre, quando, dry_run=True, fase=None, luogo=None, cup=None, restano=None):
     """Disdice la prenotazione di questa data (datetime) e, se dato, di questo luogo: elenco, "Disdici", dialogo,
     "Sì", messaggio del portale e verifica con una sessione nuova. Con dry_run si ferma al dialogo, senza il "Sì".
     Ritorna un messaggio; CupError se un controllo fallisce. fase: come in prenota ("conferma" prima del "Sì",
     poi "verifica"). cup: una sessione che ha gia' letto l'elenco (attuale() riuscito), da riusare.
+    restano: una lista che riceve gli altri appuntamenti futuri della ricetta (dal piu' vicino), letti prima di disdire.
     Dopo il "Sì" qualunque problema e' "esito incerto": la disdetta puo' essere partita lo stesso."""
     if cup is None:
         cup = CupSession(cf, nre)
@@ -1504,6 +1499,10 @@ def disdici(cf, nre, quando, dry_run=True, fase=None, luogo=None, cup=None):
             cup.attuale()
         except NonTrovata:
             raise CupError("Il portale non mostra prenotazioni per questa ricetta: non c'e' niente da disdire")
+    if restano is not None:
+        adesso = datetime.now(ZoneInfo("Europe/Rome")).replace(tzinfo=None)
+        restano += sorted((x for x in cup.prenotate if x.quando >= adesso and not (
+            x.quando == quando and (luogo is None or x.luogo.key() == luogo.key()))), key=lambda x: x.quando)
     si = cup.disdici_dialogo(quando, luogo)
     if dry_run:
         return "PROVA: arrivato al dialogo di conferma della disdetta, non confermo."

@@ -2795,7 +2795,7 @@ def test_calendario_dimenticato_con_modifica_e_disdetta(b, monkeypatch):
     b.esegui("calendario", pratica(b))
     assert pratica(b)["ics"]
     monkeypatch.setattr(c, "disdici", lambda *a, **k: "Prenotazione disdetta.")
-    assert b.disdici(pratica(b), ATT.quando.isoformat()) == "ok"
+    assert b.disdici(pratica(b), ATT.quando.isoformat(), ATT.luogo.key()) == "ok"
     assert "ics" not in pratica(b) and "Cancella dal calendario del telefono" in inviati(b)[-1]
     assert botmod.fmt(ATT.quando) in inviati(b)[-1]
     # con /modifica la ricetta cambia: l'evento scaricato era di quella vecchia

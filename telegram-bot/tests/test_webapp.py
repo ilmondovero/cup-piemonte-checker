@@ -1179,11 +1179,16 @@ def test_disdici_dalla_mini_app_con_data_ora_e_luogo(app):
     _, _, corpo = get(app, f"/ui/r/{fam['id']}/altro")
     html = corpo.decode()
     assert "Disdici questa prenotazione" in html and "data-conferma=" in html and "non si torna indietro" in html
-    quando = botmod_attuale(app, fam).quando.isoformat()
-    assert post(app, f"/ui/r/{fam['id']}/disdici", {"att": "2020-01-01T09:00:00"})[0] == 409  # data cambiata
-    assert post(app, f"/ui/r/{fam['id']}/disdici", {"att": quando}, auth_date=time.time() - 3 * 3600)[0] == 401
-    assert post(app, f"/ui/r/{fam['id']}/disdici", {"att": quando})[0] == 200
-    assert app.bot.coda.get_nowait()[:3] == ("disdici", 1, fam["id"])
+    att = botmod_attuale(app, fam)
+    quando, luogo = att.quando.isoformat(), att.luogo.key()
+    assert f'name="luogo" value="{luogo}"' in html
+    assert post(app, f"/ui/r/{fam['id']}/disdici", {"luogo": luogo, "att": "2020-01-01T09:00:00"})[0] == 409  # data cambiata
+    for sbagliato in ({"att": quando}, {"att": quando, "luogo": "OSPEDALE B"}):  # stessa ora, altro luogo
+        assert post(app, f"/ui/r/{fam['id']}/disdici", sbagliato)[0] == 409
+    assert app.bot.coda.empty()
+    assert post(app, f"/ui/r/{fam['id']}/disdici", {"att": quando, "luogo": luogo}, auth_date=time.time() - 3 * 3600)[0] == 401
+    assert post(app, f"/ui/r/{fam['id']}/disdici", {"att": quando, "luogo": luogo})[0] == 200
+    assert app.bot.coda.get_nowait() == ("disdici", 1, fam["id"], quando, luogo)
 
 
 def botmod_attuale(app, p):

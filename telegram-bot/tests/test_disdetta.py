@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pytest  # noqa: E402
 import cup_http as c  # noqa: E402
 from test_bot import ATT, b, inviati, pratica, registra  # noqa: E402,F401
 
@@ -143,7 +144,7 @@ def test_bot_dopo_la_disdetta_la_ricetta_torna_da_prenotare_e_in_pausa(b, monkey
     b.salva(p, "auto")
     chiamate = []
     monkeypatch.setattr(c, "disdici", lambda cf, nre, quando, **k: chiamate.append(quando) or "Prenotazione disdetta.")
-    assert b.disdici(pratica(b), ATT.quando.isoformat()) == "ok"
+    assert b.disdici(pratica(b), ATT.quando.isoformat(), ATT.luogo.key()) == "ok"
     p = pratica(b)
     assert chiamate == [ATT.quando] and p["stato"] == "pausa" and p["da_prenotare"] and not p.get("auto")
     ultimo = inviati(b)[-1]
@@ -153,7 +154,7 @@ def test_bot_dopo_la_disdetta_la_ricetta_torna_da_prenotare_e_in_pausa(b, monkey
 def test_bot_non_disdice_se_la_prenotazione_e_cambiata(b, monkeypatch):
     registra(b)
     monkeypatch.setattr(c, "disdici", lambda *a, **k: (_ for _ in ()).throw(AssertionError("non va chiamata")))
-    assert b.disdici(pratica(b), "2020-01-01T09:00:00") == "fallita"
+    assert b.disdici(pratica(b), "2020-01-01T09:00:00", ATT.luogo.key()) == "fallita"
     assert pratica(b)["stato"] == "attivo" and not pratica(b).get("da_prenotare")
 
 
@@ -163,7 +164,7 @@ def test_bot_disdetta_fallita_lascia_tutto_com_e(b, monkeypatch):
     def fallisce(*a, **k):
         raise c.CupError("Dialogo di conferma della disdetta non riconosciuto: non disdico")
     monkeypatch.setattr(c, "disdici", fallisce)
-    assert b.disdici(pratica(b), ATT.quando.isoformat()) == "fallita"
+    assert b.disdici(pratica(b), ATT.quando.isoformat(), ATT.luogo.key()) == "fallita"
     assert pratica(b)["stato"] == "attivo" and "La prenotazione resta com'era" in inviati(b)[-1]
 
 
@@ -173,7 +174,7 @@ def test_bot_esito_incerto_non_cambia_lo_stato_e_avvisa_l_admin(b, monkeypatch):
     def incerto(*a, **k):
         raise c.CupError("Disdetta inviata, esito incerto: la prenotazione risulta non verificabile.")
     monkeypatch.setattr(c, "disdici", incerto)
-    assert b.disdici(pratica(b), ATT.quando.isoformat()) == "incerta"
+    assert b.disdici(pratica(b), ATT.quando.isoformat(), ATT.luogo.key()) == "incerta"
     p = pratica(b)
     assert any(x.startswith("🚨") for x in inviati(b)) and p["stato"] == "pausa"
     assert p["disdetta_incerta"]["quando"] == ATT.quando.isoformat() and not p.get("da_prenotare")
@@ -186,22 +187,22 @@ def pren(giorni, cosa="VISITA - 11.11", sede="OSPEDALE A"):
                           c.Luogo(sede, "AMB 1", "Via Roma, 1 - TORINO (TO)"), cosa)
 
 
-def test_doppione_tiene_la_piu_vicina_e_disdice_la_piu_lontana():
+def test_doppioni_elenca_tutti_gli_appuntamenti_dal_piu_vicino():
     vicina, lontana, mezzo = pren(0), pren(40), pren(10)
-    assert c.doppione([lontana, vicina]) == (vicina, lontana)
-    assert c.doppione([mezzo, lontana, vicina]) == (vicina, lontana)
+    assert c.doppioni([lontana, vicina]) == [vicina, lontana]
+    assert c.doppioni([mezzo, lontana, vicina, pren(3, "ECO ADDOME")]) == [vicina, mezzo, lontana]
 
 
 def test_non_sono_doppioni_prestazioni_diverse_o_la_stessa_nello_stesso_appuntamento():
-    assert c.doppione([pren(0, "ECO ADDOME"), pren(40, "VISITA")]) is None  # prestazioni diverse
-    assert c.doppione([pren(0), pren(0)]) is None  # quantita' due, stesso appuntamento
-    assert c.doppione([pren(0)]) is None and c.doppione([]) is None
-    assert c.doppione([pren(0, ""), pren(40, "")]) is None  # senza descrizione non si decide
+    assert c.doppioni([pren(0, "ECO ADDOME"), pren(40, "VISITA")]) == []  # prestazioni diverse
+    assert c.doppioni([pren(0), pren(0)]) == []  # quantita' due, stesso appuntamento
+    assert c.doppioni([pren(0)]) == [] and c.doppioni([]) == []
+    assert c.doppioni([pren(0, ""), pren(40, "")]) == []  # senza descrizione non si decide
 
 
 def test_stessa_data_in_due_sedi_e_un_doppione():
     a, b2 = pren(5), pren(5, sede="OSPEDALE B")
-    assert c.doppione([a, b2]) is not None
+    assert c.doppioni([a, b2]) == [a, b2]
 
 
 def sessioni_finte(monkeypatch, letture, disdetta=None):
@@ -221,27 +222,20 @@ def sessioni_finte(monkeypatch, letture, disdetta=None):
     return disdette
 
 
-def test_elimina_doppione_disdice_la_piu_lontana_dopo_due_letture_uguali(monkeypatch):
-    vicina, lontana = pren(0), pren(40)
-    disdette = sessioni_finte(monkeypatch, [[lontana, vicina], [vicina, lontana]])
-    assert c.elimina_doppione("CF", "NRE", dry_run=False) == (vicina, lontana)
-    assert disdette == [lontana.quando]
+def test_disdici_doppione_disdice_solo_quello_scelto(monkeypatch):
+    vicina, mezzo, lontana = pren(0), pren(10), pren(40)
+    disdette = sessioni_finte(monkeypatch, [[lontana, vicina, mezzo]])
+    assert c.disdici_doppione("CF", "NRE", vicina.quando, vicina.luogo, dry_run=False) == [mezzo, lontana]
+    assert disdette == [vicina.quando]
 
 
-def test_letture_che_non_concordano_non_disdicono(monkeypatch):
-    vicina, lontana = pren(0), pren(40)
-    disdette = sessioni_finte(monkeypatch, [[vicina, lontana], [vicina]])
-    try:
-        c.elimina_doppione("CF", "NRE", dry_run=False)
-        assert False
-    except c.CupError as e:
-        assert "non concordano" in str(e)
-    assert disdette == []
-
-
-def test_nessun_doppione_nessuna_disdetta(monkeypatch):
-    disdette = sessioni_finte(monkeypatch, [[pren(0)]])
-    assert c.elimina_doppione("CF", "NRE", dry_run=False) is None and disdette == []
+def test_disdici_doppione_mai_se_l_elenco_e_cambiato(monkeypatch):
+    vicina, lontana, altrove = pren(0), pren(40), pren(0, sede="OSPEDALE B")
+    for elenco in ([vicina], [lontana, pren(50)], [altrove, lontana]):  # rimasto l'unico, sparito, in un altro luogo
+        disdette = sessioni_finte(monkeypatch, [elenco])
+        with pytest.raises(c.CupError, match="non disdico"):
+            c.disdici_doppione("CF", "NRE", vicina.quando, vicina.luogo, dry_run=False)
+        assert disdette == []
 
 
 def test_prima_prenotazione_con_nessun_record_falso_non_prenota_due_volte(monkeypatch):
@@ -264,35 +258,6 @@ def test_prima_prenotazione_con_nessun_record_falso_non_prenota_due_volte(monkey
         assert False
     except c.GiaPrenotata as e:
         assert "risulta prenotata" in str(e)
-
-
-def test_bot_risolve_il_doppione_e_dice_cosa_tiene_e_cosa_disdice(b, monkeypatch):
-    registra(b)
-    vicina, lontana = pren(0), pren(40)
-    monkeypatch.setattr(c, "check", lambda *a, **k: {"attuale": lontana, "slots": [], "sessione": None, "migliori": [],
-                                                    "doppione": (vicina, lontana)})
-    monkeypatch.setattr(c, "elimina_doppione", lambda *a, **k: (vicina, lontana))
-    b.controlla(pratica(b))
-    assert c.attuale_di if False else True
-    import bot as botmod
-    assert botmod.attuale_di(pratica(b)).quando == vicina.quando
-    t = inviati(b)[-1]
-    assert "prenotata due volte" in t and f"{vicina.quando:%d/%m/%Y}" in t and f"{lontana.quando:%d/%m/%Y}" in t
-    assert "Tenuta" in t and "Disdetta" in t
-
-
-def test_bot_doppione_non_risolto_avvisa_una_volta_ogni_sei_ore(b, monkeypatch):
-    registra(b)
-    vicina, lontana = pren(0), pren(40)
-    monkeypatch.setattr(c, "check", lambda *a, **k: {"attuale": lontana, "slots": [], "sessione": None, "migliori": [],
-                                                    "doppione": (vicina, lontana)})
-
-    def no(*a, **k):
-        raise c.CupError("Dialogo di conferma della disdetta non riconosciuto: non disdico")
-    monkeypatch.setattr(c, "elimina_doppione", no)
-    b.controlla(pratica(b))
-    b.controlla(pratica(b))
-    assert sum("prenotata due volte" in x for x in inviati(b)) == 1
 
 
 def test_bot_non_prenota_una_nuova_con_una_conferma_incerta_in_sospeso(b, monkeypatch):
@@ -362,9 +327,9 @@ def test_errore_imprevisto_nella_verifica_lascia_una_traccia(monkeypatch):
 
 def test_le_righe_passate_non_fanno_disdire_quella_futura():
     passata, futura = pren(-5000), pren(40)
-    assert c.doppione([passata, futura]) is None
+    assert c.doppioni([passata, futura]) == []
     vicina = pren(0)
-    assert c.doppione([passata, vicina, futura]) == (vicina, futura)
+    assert c.doppioni([passata, vicina, futura]) == [vicina, futura]
 
 
 def test_stessa_data_in_due_sedi_si_disdice_quella_giusta():
@@ -380,32 +345,13 @@ def test_stessa_data_in_due_sedi_si_disdice_quella_giusta():
     assert s.lista.inviati[0]["javax.faces.source"].endswith(":1:disdiciButton")
 
 
-def test_elimina_doppione_con_la_lettura_del_controllo_apre_una_sola_sessione(monkeypatch):
-    vicina, lontana = pren(0), pren(40)
-    disdette = sessioni_finte(monkeypatch, [[vicina, lontana]])
-    visto, chiamate = (vicina, lontana), []
-    monkeypatch.setattr(c, "disdici", lambda cf, nre, quando, **k: chiamate.append((quando, k)) or "Prenotazione disdetta.")
-    assert c.elimina_doppione("CF", "NRE", dry_run=False, visto=visto) == visto
-    quando, k = chiamate[0]
-    assert quando == lontana.quando and k["luogo"] == lontana.luogo and k["cup"] is not None and disdette == []
-
-
-def test_bot_errore_imprevisto_nel_doppione_non_esce_da_controlla(b, monkeypatch):
-    registra(b)
-    vicina, lontana = pren(0), pren(40)
-    monkeypatch.setattr(c, "check", lambda *a, **k: {"attuale": lontana, "slots": [], "sessione": None, "migliori": [],
-                                                    "doppione": (vicina, lontana)})
-    monkeypatch.setattr(c, "elimina_doppione", lambda *a, **k: (_ for _ in ()).throw(TypeError("riga strana")))
-    b.controlla(pratica(b))
-
-
 def test_disdetta_riuscita_non_cancella_una_conferma_incerta_in_sospeso(b, monkeypatch):
     registra(b)
     p = pratica(b)
     p["incerta"] = {"quando": datetime(2027, 1, 1, 9, 0).isoformat(), "luogo": "OSPEDALE A"}
     b.salva(p, "incerta")
     monkeypatch.setattr(c, "disdici", lambda *a, **k: "Prenotazione disdetta.")
-    assert b.disdici(pratica(b), ATT.quando.isoformat()) == "ok"
+    assert b.disdici(pratica(b), ATT.quando.isoformat(), ATT.luogo.key()) == "ok"
     assert pratica(b).get("incerta")
 
 
@@ -420,7 +366,7 @@ def test_bot_con_una_disdetta_da_verificare_non_ne_parte_un_altra(b, monkeypatch
     registra(b)
     segna_disdetta_incerta(b)
     monkeypatch.setattr(c, "disdici", lambda *a, **k: (_ for _ in ()).throw(AssertionError("non va chiamata")))
-    assert b.disdici(pratica(b), ATT.quando.isoformat()) == "fallita"
+    assert b.disdici(pratica(b), ATT.quando.isoformat(), ATT.luogo.key()) == "fallita"
 
 
 def test_bot_disdetta_incerta_ancora_presente_al_controllo_dopo(b, monkeypatch):

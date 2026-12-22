@@ -126,7 +126,8 @@ re!(ID_A, r#"id="(_ricettaelettronica_WAR_cupprenotazione_:appuntamentiForm:[^"]
 re!(SELEZIONA, r"\A>\s*Seleziona\s*<");
 re!(AREA, r#"id="(_ricettaelettronica_WAR_cupprenotazione_:appuntamentiForm:nextArea)""#);
 re!(PULISCI, r"'(_ricettaelettronica_WAR_cupprenotazione_:appuntamentiForm:notifyCleaner)'");
-re!(CF, r"^[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]$");
+// omocodia: le cifre del codice fiscale possono diventare lettere (0-9 -> LMNPQRSTUV)
+re!(CF, r"^[A-Z]{6}[0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]$");
 re!(NRE, r"^[0-9A-Z]{15}$");
 
 /// I primi `n` caratteri di `s` (mai a meta' di un carattere).
@@ -996,6 +997,8 @@ mod test {
             credenziali(" rssmra80a01l219x ", "010a0 0000000001").unwrap(),
             ("RSSMRA80A01L219X".into(), "010A00000000001".into())
         );
+        assert!(credenziali("RSSMRA80A01L21VH", "010A00000000001").is_ok()); // omocodia: 9 -> V
+        assert!(matches!(credenziali("RSSMRA80A01L21AH", "010A00000000001"), Err(Errore::DatiNonValidi(_))));
         assert!(matches!(credenziali("RSSMRA80A01L219", "010A00000000001"), Err(Errore::DatiNonValidi(_))));
         assert!(matches!(credenziali("RSSMRA80A01L219X", "010A0000000000"), Err(Errore::DatiNonValidi(_))));
     }

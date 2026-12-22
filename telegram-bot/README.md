@@ -48,7 +48,7 @@ piccolo, senza Chromium.
      stato sparisce; se il processo si ferma dopo la Conferma resta, e al riavvio diventa esito incerto.
      L'app, solo in quel momento, si aggiorna ogni 5 secondi.
    - **Verifica rapida.** Dopo la Conferma (anche se il portale risponde con un errore o non risponde)
-     il bot verifica con pause crescenti (2, 5, 10, 20, 40 secondi), in tutto al massimo 3 minuti:
+     il bot verifica con pause crescenti (10, 15, 20, 30, 40 secondi), in tutto al massimo 3 minuti:
      nessuna richiesta aspetta oltre, e con meno di 30 secondi rimasti non tenta piu'.
    - **Da verificare.** Se la verifica non chiude, la data nuova resta "⚠️ Da verificare" su pannello e
      scheda, sotto la prenotazione vera. La prenotazione salvata cambia solo quando il portale la
@@ -110,6 +110,19 @@ piccolo, senza Chromium.
    center), il bot rimanda una volta sola lo stesso modulo come l'aveva compilato il portale: un campo
    facoltativo non fa perdere la data. Senza contatti il modulo parte come prima.
 
+9. **Disdetta (solo dalla Mini App, "✏️ Modifica").** Dopo la conferma con data, ora e luogo il bot disdice quella
+   prenotazione e solo quella: se data o luogo non tornano, o se il dialogo del portale non si riconosce, non
+   disdice. Dopo la disdetta la ricetta torna da prenotare, in pausa e con la conferma automatica spenta. Se
+   l'esito è incerto lo chiude il primo controllo dopo "Riprendi".
+
+10. **Ricetta prenotata più volte.** Se un controllo trova la stessa prestazione della ricetta in due o più
+    appuntamenti futuri diversi, il bot manda in chat l'elenco con data, ora e luogo e un pulsante per ciascuno
+    (al massimo 15). Disdice **solo quello che l'utente sceglie**, dopo una conferma; se non risponde non disdice
+    nulla. Prima di disdire rilegge l'elenco: se quell'appuntamento non c'è più o è rimasto l'unico, si ferma.
+    L'avviso non si ripete a ogni controllo, ma solo se compare un appuntamento nuovo, dopo un tentativo di disdetta
+    o con "🔄 Controlla ora" (anche dalla Mini App: l'elenco arriva in chat). Finché gli appuntamenti sono più di uno
+    il bot non cerca altre date e non prenota da solo: pannello e scheda lo dicono.
+
 Comandi: `/stato`, `/date`, `/calendario`, `/controlla`, `/aggiungi`, `/dati`, `/contatti`, `/modifica`, `/sede`, `/auto`,
 `/pausa`, `/riprendi`, `/cancella`, `/privacy`. Chi gestisce il bot ha anche `/admin` e `/automatico` (vedi "Cambi del portale").
 
@@ -118,7 +131,8 @@ Comandi: `/stato`, `/date`, `/calendario`, `/controlla`, `/aggiungi`, `/dati`, `
 Ogni ricetta ha la sua zona: una data va bene solo se la sede è lì.
 
 - **Stessa sede** della prenotazione (o una sede vista nei controlli).
-- **Un comune**: quello della prenotazione o un altro scritto a mano.
+- **Un comune**: quello della prenotazione o un altro scritto a mano (del Piemonte, o mostrato dal portale per
+  quella ricetta: un nome sbagliato viene rifiutato).
 - **Alcuni comuni**: un elenco, fino a 30. Il preset **"Torino e prima cintura"** (in chat e nella Mini
   App) vale per Torino, Beinasco, Borgaro Torinese, Collegno, Grugliasco, Moncalieri, Nichelino,
   Orbassano, Rivoli, San Mauro Torinese, Settimo Torinese e Venaria Reale. Un elenco scelto a mano si fa
