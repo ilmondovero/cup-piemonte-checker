@@ -122,6 +122,8 @@ piccolo, senza Chromium.
     L'avviso non si ripete a ogni controllo, ma solo se compare un appuntamento nuovo, dopo un tentativo di disdetta
     o con "🔄 Controlla ora" (anche dalla Mini App: l'elenco arriva in chat). Finché gli appuntamenti sono più di uno
     il bot non cerca altre date e non prenota da solo: pannello e scheda lo dicono.
+    Se un appuntamento della stessa prestazione è già passato (un ciclo di sedute) manda solo l'elenco, senza
+    proporre disdette.
 
 Comandi: `/stato`, `/date`, `/calendario`, `/controlla`, `/aggiungi`, `/dati`, `/contatti`, `/modifica`, `/sede`, `/auto`,
 `/pausa`, `/riprendi`, `/cancella`, `/privacy`. Chi gestisce il bot ha anche `/admin` e `/automatico` (vedi "Cambi del portale").
@@ -394,7 +396,9 @@ Chi lo mette online ne è responsabile. Il codice fa questo:
 - **Consenso prima di tutto.** Finché l'utente non accetta l'informativa, nel database non c'è nulla.
 - **Controllo all'utente.** `/dati` mostra i dati mascherati, `/modifica` li cambia, `/contatti` cambia o
   toglie email e cellulare, `/cancella` li elimina tutti (con `VACUUM` del database).
-- **Cancellazione automatica** in quattro casi: la data della prenotazione è passata; la
+- **Cancellazione automatica** in quattro casi: la data della prenotazione è passata e il
+  portale non mostra altri appuntamenti futuri della ricetta (se ce n'è uno, il bot segue quello e spegne la
+  conferma automatica; se una data non si legge o il portale non risponde, non cancella e riprova); la
   registrazione è rimasta incompleta per più di 24 ore; il bot è in pausa da più di 30 giorni;
   l'utente ha bloccato il bot.
 - **Log senza dati personali.** I log non contengono codice fiscale, NRE, testo del portale né id

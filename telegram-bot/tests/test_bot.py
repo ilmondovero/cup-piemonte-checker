@@ -7,6 +7,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -245,7 +246,7 @@ def b(tmp_path, monkeypatch):
     bot.contatti = []
 
     def prenota(cf, nre, slot, sessione=None, zona="sede", dry_run=True, libera=False, nuova=False, calendario=None,
-                fase=None, contatti=None):
+                fase=None, contatti=None, attesa=None):
         bot.chiamate.append((cf, slot.key(), sessione, dry_run))
         bot.contatti.append(contatti)
         bot.libere.append(libera)
@@ -651,27 +652,30 @@ def test_nessun_record_ripetuto_mette_in_pausa(b, monkeypatch):
 def test_data_passata_cancella_la_pratica(b, monkeypatch):
     registra(b)
     passata = c.Prenotazione(datetime.now() - timedelta(days=1), ATT.luogo, ATT.cosa)
-    monkeypatch.setattr(c, "check", lambda *a: {"attuale": passata, "slots": [], "migliori": [], "sessione": None})
+    monkeypatch.setattr(c, "check", lambda *a: {"attuale": passata, "slots": [], "migliori": [],
+                                              "sessione": SimpleNamespace(prenotate=[passata], n_prenotate=1)})
     b.controlla(pratica(b))
     assert not b.store.della_chat(1)
 
 
-def test_appuntamento_finito_archivia_senza_chiamare_il_portale(b, monkeypatch):
+def test_appuntamento_finito_archivia_se_il_portale_non_ne_mostra_altri(b, monkeypatch):
     registra(b)
     p = pratica(b)
     p["attuale"] = botmod.pren_to_dict(c.Prenotazione(botmod.adesso().replace(tzinfo=None) - timedelta(hours=3),
                                                       ATT.luogo, ATT.cosa))
     b.store.modifica(p["id"], lambda f: f.update(attuale=p["attuale"]))
-    monkeypatch.setattr(c, "check", lambda *a: pytest.fail("il portale non va interrogato"))
+    monkeypatch.setattr(c, "check", lambda *a: {"attuale": botmod.attuale_di(p), "slots": [], "migliori": [],
+                                              "sessione": SimpleNamespace(prenotate=[botmod.attuale_di(p)], n_prenotate=1)})
     b.controlla(pratica(b))
     assert not b.store.della_chat(1) and "e' passato: ho archiviato" in inviati(b)[-1]
 
 
-def test_pulizia_archivia_anche_in_pausa(b):
+def test_pulizia_archivia_anche_in_pausa(b, monkeypatch):
     registra(b)
     p = pratica(b)
     att = botmod.pren_to_dict(c.Prenotazione(botmod.adesso().replace(tzinfo=None) - timedelta(hours=3), ATT.luogo, ATT.cosa))
     b.store.modifica(p["id"], lambda f: f.update(attuale=att, stato="pausa"))
+    monkeypatch.setattr(c, "cerca", lambda *a: botmod.pren_from_dict(att))
     b.ultima_pulizia = 0
     b.pulizia()
     assert not b.store.della_chat(1)
@@ -1700,9 +1704,12 @@ def fra(giorni, ora=9):
     return (datetime.now() + timedelta(days=giorni)).replace(hour=ora, minute=0, second=0, microsecond=0)
 
 
-def con_date(monkeypatch, att_quando, *quando):
+def con_date(b, monkeypatch, att_quando, *quando):
     """Il portale trova queste date nella sede della prenotazione (A), che e' a att_quando."""
     att = c.Prenotazione(att_quando, ATT.luogo, ATT.cosa)
+    p = pratica(b)
+    p["attuale"] = botmod.pren_to_dict(att)  # la stessa che il bot segue gia'
+    b.salva(p, "attuale")
     slots = [c.Slot(q, c.Luogo("OSPEDALE A", f"AMB {i}", ATT.luogo.indirizzo), f"g{i}") for i, q in enumerate(quando)]
     monkeypatch.setattr(c, "check", lambda *a: {"attuale": att, "slots": slots, "sessione": "S",
                                                 "migliori": [x for x in slots if x.quando < att.quando]})
@@ -1723,7 +1730,7 @@ def solo(*giorni):
 
 def test_calendario_solo_le_date_nei_giorni_si(b, monkeypatch):
     registra(b)
-    prima, giusta = con_date(monkeypatch, fra(60), fra(10), fra(20))
+    prima, giusta = con_date(b, monkeypatch, fra(60), fra(10), fra(20))
     scegli_calendario(b, no=[iso(prima.quando)])
     b.controlla(pratica(b))
     p = pratica(b)
@@ -1739,11 +1746,11 @@ def test_auto_mai_per_oggi_e_giorno_minimo_dal_calendario(b, monkeypatch):
     registra(b)
     attiva_auto(b, giorni=7)  # pulsante di un messaggio di prima: accende e basta
     oggi = datetime.now().replace(hour=23, minute=59, second=0, microsecond=0)
-    [stasera] = con_date(monkeypatch, fra(60), oggi)
+    [stasera] = con_date(b, monkeypatch, fra(60), oggi)
     b.controlla(pratica(b))
     assert not b.chiamate and b.offerte[pratica(b)["id"]]["slots"] == [stasera]  # oggi: solo col pulsante
     b.offerte.clear()
-    presto, dopo = con_date(monkeypatch, fra(60), fra(1), fra(4))
+    presto, dopo = con_date(b, monkeypatch, fra(60), fra(1), fra(4))
     k = scegli_calendario(b, no_fino=iso(fra(3)))
     b.controlla(pratica(b))
     assert b.chiamate == [(CF, dopo.key(), "S", False)] and b.calendari == [k]
@@ -1752,7 +1759,7 @@ def test_auto_mai_per_oggi_e_giorno_minimo_dal_calendario(b, monkeypatch):
 def test_calendario_auto_piu_tardi_se_la_prenotazione_e_in_un_giorno_no(b, monkeypatch):
     registra(b)
     attiva_auto(b)
-    presto, sbagliata, giusta, lontana = con_date(monkeypatch, fra(30), fra(5), fra(10), fra(40), fra(300))
+    presto, sbagliata, giusta, lontana = con_date(b, monkeypatch, fra(30), fra(5), fra(10), fra(40), fra(300))
     k = scegli_calendario(b, no=[iso(fra(30)), iso(fra(5)), iso(fra(10))])
     b.controlla(pratica(b))
     assert b.chiamate == [(CF, giusta.key(), "S", False)] and b.calendari == [k]
@@ -1764,7 +1771,7 @@ def test_calendario_auto_piu_tardi_se_la_prenotazione_e_in_un_giorno_no(b, monke
 def test_calendario_niente_catena_se_la_prenotazione_e_in_un_giorno_si(b, monkeypatch):
     registra(b)
     attiva_auto(b)
-    prima, dopo = con_date(monkeypatch, fra(40), fra(33), fra(47))
+    prima, dopo = con_date(b, monkeypatch, fra(40), fra(33), fra(47))
     k = scegli_calendario(b, no=[iso(fra(20))])
     b.controlla(pratica(b))
     assert b.chiamate == [(CF, prima.key(), "S", False)] and b.calendari == [k]
@@ -1775,7 +1782,7 @@ def test_calendario_niente_catena_se_la_prenotazione_e_in_un_giorno_si(b, monkey
 def test_calendario_senza_date_buone_tengo_la_mia(b, monkeypatch):
     registra(b)
     attiva_auto(b)
-    a, b2 = con_date(monkeypatch, fra(60), fra(10), fra(20))
+    a, b2 = con_date(b, monkeypatch, fra(60), fra(10), fra(20))
     scegli_calendario(b, no=[iso(a.quando), iso(b2.quando)])
     b.controlla(pratica(b))
     assert not b.chiamate and pratica(b)["id"] not in b.offerte
@@ -1887,7 +1894,7 @@ def test_auto_vecchia_resta_accesa_e_tiene_i_giorni(b, monkeypatch):
     p = pratica(b)
     p["auto"] = {"giorni": 7}
     b.store.save(p)
-    presto, dopo = con_date(monkeypatch, fra(60), fra(3), fra(8))
+    presto, dopo = con_date(b, monkeypatch, fra(60), fra(3), fra(8))
     b.controlla(pratica(b))
     assert b.chiamate == [(CF, dopo.key(), "S", False)]
     assert b.calendari[0]["no_fino"] == (botmod.adesso().date() + timedelta(days=6)).isoformat()

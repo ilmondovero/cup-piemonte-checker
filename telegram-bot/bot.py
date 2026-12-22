@@ -148,8 +148,8 @@ PRIVACY = (
     "che ti mando viaggiano su Telegram come messaggi normali e restano nella chat finche' non la cancelli.\n\n"
     "Base giuridica: il tuo consenso esplicito (sono dati sanitari). Puoi ritirarlo in ogni momento con "
     "/cancella, che elimina tutto; poi cancella anche la chat (\"Elimina per entrambi\"). Puoi vedere i "
-    "dati con /dati e cambiarli con /modifica. Vengono cancellati da soli quando la data della prenotazione "
-    "e' passata, o dopo 30 giorni di pausa.\n\n"
+    "dati con /dati e cambiarli con /modifica. Vengono cancellati da soli quando la ricetta non ha "
+    "piu' appuntamenti futuri, o dopo 30 giorni di pausa.\n\n"
     "Il portale chiede solo codice fiscale e NRE: chiunque li abbia puo' gestire la prenotazione, anche "
     "da qui. Usa il bot solo per le tue ricette o per quelle di un familiare che ti ha autorizzato "
     "(/aggiungi).\n\n"
@@ -339,7 +339,7 @@ def incerta_da(ic):
 
 
 def passata(p):
-    """L'appuntamento c'e' ed e' finito da un po': la ricetta non serve piu'."""
+    """L'appuntamento c'e' ed e' finito da un po'. La ricetta puo' averne altri: prima di archiviarla si rilegge."""
     att = attuale_di(p)
     return bool(att) and not da_prenotare(p) and att.quando + timedelta(hours=PASSATA_ORE) < adesso()
 
@@ -1516,7 +1516,7 @@ class Bot:
         return None
 
     def archivia_passata(self, p):
-        """Appuntamento finito: via la ricetta (niente controlli sul portale) e un avviso con data, ora e luogo."""
+        """Appuntamento finito: il portale non ne mostra altri futuri: via la ricetta e un avviso con data, ora e luogo."""
         att = attuale_di(p)
         self.scarta(p["id"])
         self.store.delete(p["id"])
@@ -1525,6 +1525,43 @@ class Bot:
                      f"{indirizzo(att.luogo)}) e' passato: ho archiviato la ricetta e i suoi controlli.\n"
                      "Per seguirne un'altra: /aggiungi.")
         self.aggiorna_pannello(p["chat_id"])
+
+    def segui_prossimo(self, p, att):
+        """L'appuntamento seguito e' passato ma la ricetta ne ha un altro futuro (un ciclo di sedute, un'altra
+        prestazione): da qui si segue quello. Offerte e scelte di prima riguardavano l'appuntamento passato."""
+        vecchio, auto = attuale_di(p), bool(p.get("auto"))
+        p["attuale"] = pren_to_dict(att)
+        p.update(notificati={}, ignorati=[], tentati_auto=[], auto=None, prima=prima_con({}, p["attuale"]))
+        for k in ("auto_sospesa", "ics", "assenze", "non_trovata"):
+            p.pop(k, None)
+        self.scarta(p["id"])
+        self.salva(p, "attuale", "notificati", "ignorati", "tentati_auto", "auto", "prima", "auto_sospesa", "ics", "assenze",
+                   "non_trovata")
+        log.info("pratica %s/%s: appuntamento passato, seguo il prossimo", uid(p["chat_id"]), p["id"])
+        self.dire(p, f"L'appuntamento del {fmt(vecchio.quando)} è passato. " +
+                  descrivi_prenotazione(att, "La ricetta ne ha un altro e ora seguo questo") +
+                  ("\n\nHo spento la conferma automatica: se vuoi, riattivala con /auto." if auto else "") +
+                  ("\n\nI controlli restano in pausa: ▶️ Riprendi per farli ripartire." if p["stato"] == "pausa" else ""))
+        self.aggiorna_pannello(p["chat_id"])
+
+    def verifica_passata(self, p):
+        """Ricetta in pausa con l'appuntamento passato: si rilegge l'elenco (senza aprire "Sposta") e si archivia solo
+        se non ce ne sono di futuri. Nel dubbio resta: si riprova alla prossima pulizia."""
+        if self.sessione_viva_stesso_cf(p):
+            return  # una sessione nuova libererebbe la data offerta per l'altra ricetta
+        try:
+            att = self.portale(cup_http.cerca, p["cf"], p["nre"], pid=p["id"])
+        except cup_http.NonAttiva:  # erogata o disdetta: nessuna prenotazione attiva
+            return self.archivia_passata(p)
+        except cup_http.NonTrovata:  # il portale a volte lo dice per errore
+            p["assenze"] = p.get("assenze", 0) + 1
+            if p["assenze"] >= ASSENZE_PAUSA:
+                return self.archivia_passata(p)
+            return self.salva(p, "assenze")
+        if att.quando >= adesso():
+            self.segui_prossimo(p, att)
+        else:
+            self.archivia_passata(p)
 
     def senza_sposta(self, p, res, manuale, disservizio):
         """La prenotazione si legge ma sulla sua riga manca "Sposta": si aggiorna la prenotazione, niente date.
@@ -1575,9 +1612,6 @@ class Bot:
 
     def controlla(self, p, manuale=False):
         chat = p["chat_id"]
-        if passata(p):
-            self.archivia_passata(p)
-            return None
         nuova = da_prenotare(p)
         disservizio = self.store.valore("disservizio_utenti")  # prima della sessione, che puo' chiuderlo
         try:
@@ -1593,6 +1627,9 @@ class Bot:
                 res = self.portale(cup_http.check, p["cf"], p["nre"], zona_di(p), pid=p["id"])
         except (cup_http.NonTrovata, cup_http.NonAttiva) as e:
             forse_sbaglia = isinstance(e, cup_http.NonTrovata) and p.get("assenze", 0) + 1 < ASSENZE_PAUSA
+            if passata(p) and not forse_sbaglia:  # finito, e il portale non mostra altre prenotazioni attive
+                self.archivia_passata(p)
+                return None
             if nuova and not forse_sbaglia:
                 p.pop("assenze", None)
                 p.update(stato="pausa", pausa_da=time.time(), libera=True)
@@ -1635,18 +1672,35 @@ class Bot:
             if res.get("cosa"):
                 p["attuale"]["cosa"] = res["cosa"]
             res["attuale"] = attuale_di(p)
+        att = res["attuale"]
+        if not nuova and attuale_di(p) and attuale_di(p).quando < adesso() <= att.quando:
+            self.segui_prossimo(p, att)
+        elif not nuova and attuale_di(p) and attuale_di(p).quando != att.quando and (p.get("auto") or p.get("auto_sospesa")):
+            # un altro appuntamento (cambiato altrove, o un'altra riga dell'elenco): il consenso era per quello di prima
+            auto = p.get("auto")
+            p["auto"] = None
+            p.pop("auto_sospesa", None)  # nemmeno la verifica di un esito incerto la riaccende
+            self.salva(p, "auto", "auto_sospesa")
+            if auto:
+                self.dire(p, descrivi_prenotazione(att, "La prenotazione seguita è cambiata: ora risulta") +
+                          "\n\nHo spento la conferma automatica: se vuoi, riattivala con /auto.")
         if res.get("doppioni"):
             self.avvisa_doppioni(p, res, manuale)
             return None
-        att = res["attuale"]
         res["migliori"] = migliori(p, res)  # da qui in poi (avvisi, automatica, app) valgono solo queste
         self.sessioni[p["id"]] ={"ts": time.time(), "sessione": res["sessione"], "slots": res["slots"]}
         if att.quando < adesso():
-            self.scarta(p["id"])
-            self.store.delete(p["id"])
-            self.dire(p, f"La data della prenotazione ({fmt(att.quando)}) e' passata: ho cancellato i dati di "
-                         "questa ricetta. Per seguirne un'altra: /aggiungi.")
-            self.aggiorna_pannello(chat)
+            # passato anche durante il controllo: si archivia solo se l'elenco letto non ha altro di futuro o illeggibile
+            elenco = res["sessione"]
+            future = [x for x in elenco.prenotate if x.quando >= adesso()]
+            if elenco.n_prenotate != len(elenco.prenotate):
+                return self.errore_controllo(p, cup_http.CupError("un'altra prenotazione della ricetta ha la data non "
+                                                                  "leggibile"), manuale)
+            p["attuale"] = pren_to_dict(att)
+            if future:
+                self.segui_prossimo(p, min(future, key=lambda x: x.quando))
+                return None
+            self.archivia_passata(p)
             return None
         if res.get("senza_sposta"):
             self.senza_sposta(p, res, manuale, disservizio)
@@ -1880,7 +1934,8 @@ class Bot:
     def avvisa_doppioni(self, p, res, manuale=False):
         """La stessa prestazione della ricetta e' prenotata in piu' appuntamenti: all'utente l'elenco con data e luogo e
         un pulsante per ciascuno. Si disdice solo quello che sceglie e conferma; senza risposta, niente. L'avviso non si
-        ripete a ogni controllo: solo se compare un appuntamento nuovo, dopo una disdetta o con "Controlla ora"."""
+        ripete a ogni controllo: solo se compare un appuntamento nuovo, dopo una disdetta o con "Controlla ora".
+        Se un appuntamento della stessa prestazione e' gia' passato e' un ciclo di sedute: solo l'elenco, nessun invito."""
         chat, voci, ora = p["chat_id"], res["doppioni"], time.time()
         self.scarta(p["id"])  # offerte e date di prima: finche' non sceglie non si cerca
         for campo, chiudi in (("incerta", self.chiudi_incerta), ("disdetta_incerta", self.chiudi_disdetta_incerta)):
@@ -1897,8 +1952,8 @@ class Bot:
         elenco = "\n".join(f"{n}. 📅 {fmt(x.quando)}\n    📍 {x.luogo}" + (f"\n    🩺 {x.cosa}" if len(cose) > 1 else "")
                            for n, x in enumerate(voci[:MAX_DOPPIONI], 1))
         p.update(errori=0, attuale=pren_to_dict(att), viste=[],
-                 ultimo={"ts": ora, "testo": f"Prenotata {len(voci)} volte:\n{elenco}"},
-                 riassunto={"ts": ora, "doppioni": len(voci), "viste": 0, "area": 0, "migliori": 0, "estesa": False,
+                 ultimo={"ts": ora, "testo": f"{len(voci)} appuntamenti prenotati:\n{elenco}"},
+                 riassunto={"ts": ora, "doppioni": len(voci), "ciclo": bool(res.get("ciclo")), "viste": 0, "area": 0, "migliori": 0, "estesa": False,
                             "prima_area": ""})
         self.salva(p, "errori", "assenze", "attuale", "viste", "ultimo", "riassunto")
         self.fissa_prima(p)
@@ -1910,9 +1965,15 @@ class Bot:
                        "callback_data": f"dd:{p['id']}:{token}:{n - 1}"}] for n, x in enumerate(voci[:MAX_DOPPIONI], 1)]
             righe.append([{"text": "Non disdire nulla", "callback_data": f"dn:{p['id']}"}])
             altri = f"\n… e altri {len(voci) - MAX_DOPPIONI}" if len(voci) > MAX_DOPPIONI else ""
-            if self.dire(p, f"⚠️ Questa ricetta risulta prenotata {len(voci)} volte:\n🩺 {' + '.join(cose)}\n\n{elenco}{altri}\n\n"
-                            "Se vuoi disdirne uno, toccalo qui sotto: ti chiedo conferma. Se non rispondi non disdico "
-                            "nulla. Finché ce n'è più di uno non cerco altre date.", righe):
+            if res.get("ciclo"):
+                detto = self.dire(p, f"🗓 Questa ricetta ha ancora {len(voci)} appuntamenti:\n🩺 {' + '.join(cose)}\n\n{elenco}"
+                                     f"{altri}\n\nSembra un ciclo di sedute: restano tutti com'erano. Finché ce n'è più di "
+                                     "uno non cerco altre date.")
+            else:
+                detto = self.dire(p, f"⚠️ Questa ricetta risulta prenotata {len(voci)} volte:\n🩺 {' + '.join(cose)}\n\n{elenco}{altri}\n\n"
+                                     "Se vuoi disdirne uno, toccalo qui sotto: ti chiedo conferma. Se non rispondi non "
+                                     "disdico nulla. Finché ce n'è più di uno non cerco altre date.", righe)
+            if detto:
                 # solo se l'avviso e' arrivato: altrimenti ci riprova il controllo dopo
                 p["doppioni"] = {"token": token, "voci": [pren_to_dict(x) for x in voci]}
                 self.salva(p, "doppioni")
@@ -2161,7 +2222,8 @@ class Bot:
                 esito = self.portale(cup_http.prenota, p["cf"], p["nre"], slot, sessione=sessione,
                                      zona=zona_di(p), dry_run=self.prova, libera=libera, nuova=nuova,
                                      calendario=calendario, fase=lambda nome: self.fase(p, nome),
-                                     contatti=contatti, pid=p["id"], paziente=True)
+                                     contatti=contatti, attesa=None if nuova else attuale_di(p).quando,
+                                     pid=p["id"], paziente=True)
             except Exception:
                 ic = self.togli_in_corso(p)  # prima di ogni messaggio: scheda e pannello non la mostrano piu'
                 raise
@@ -2989,6 +3051,8 @@ class Bot:
         ora = orario(r["ts"]).strftime("%H:%M")
         if r.get("errore"):
             return f"⏱ {ora} · il portale non ha risposto, riprovo da solo"
+        if r.get("doppioni") and r.get("ciclo"):
+            return f"⏱ {ora} · {r['doppioni']} appuntamenti: non cerco altre date"
         if r.get("doppioni"):
             return (f"⏱ {ora} · ⚠️ prenotata {r['doppioni']} volte: non cerco date. Tocca 🔄 Controlla ora per scegliere "
                     "in chat quale disdire")
@@ -3664,9 +3728,15 @@ class Bot:
         if time.time() - self.ultima_pulizia < 3600:
             return
         self.ultima_pulizia = time.time()
-        for p in self.store.tutte():  # anche quelle in pausa, che i controlli non li rivedono
-            if p["stato"] in ("attivo", "pausa") and passata(p):
-                self.archivia_passata(p)
+        for p in self.store.tutte():  # quelle in pausa: le attive le archivia il controllo
+            if p["stato"] == "pausa" and passata(p):
+                try:
+                    self.verifica_passata(p)
+                except Exception as e:
+                    log.warning("pratica %s/%s: appuntamento passato non verificato (%s)", uid(p["chat_id"]), p["id"],
+                                type(e).__name__)
+                    if isinstance(e, requests.RequestException):
+                        break  # il portale non risponde: le altre alla prossima pulizia
         for pid, chat in self.store.pulizia(time.time()):
             self.scarta(pid)
             log.info("pratica %s/%s cancellata: registrazione incompleta o pausa oltre 30 giorni", uid(chat), pid)

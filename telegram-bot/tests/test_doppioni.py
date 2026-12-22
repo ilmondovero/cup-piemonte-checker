@@ -33,6 +33,7 @@ def portale(b, monkeypatch):
     class S:
         def __init__(self, cf, nre):
             self.prenotate, self.n_prenotate, self.note_attuale = list(P.righe), len(P.righe), []
+            self.gia_fatte = set()
 
         def attuale(self):
             return self.prenotate[0]
@@ -202,6 +203,7 @@ def finto_cup(monkeypatch):
     class S:
         def __init__(self, cf, nre):
             self.prenotate, self.n_prenotate, self.search, self.lista = list(P.righe), len(P.righe), {}, self
+            self.gia_fatte = set()
 
         def attuale(self):
             return self.prenotate[0]

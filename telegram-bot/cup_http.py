@@ -492,6 +492,7 @@ class CupSession:
         self.prenotate = []  # tutte le righe in stato PRENOTATO dell'elenco (una per prestazione, se piu' d'una)
         self.n_prenotate = 0  # righe PRENOTATO, anche quelle di cui non si legge la data
         self.righe_prenotate = []
+        self.gia_fatte = set()  # prestazioni (_norm) con un appuntamento gia' passato, prenotato o erogato
         self.note_attuale = []  # le note della prenotazione attuale, lette dall'elenco
         self.s = requests.Session()
         self.s.headers["User-Agent"] = UA
@@ -503,7 +504,9 @@ class CupSession:
         self.passo_elenco = "elenco"  # "verifica" per la sessione che controlla l'esito di una Conferma
 
     def attuale(self):
-        """La prenotazione in stato PRENOTATO per questa ricetta."""
+        """La prenotazione in stato PRENOTATO per questa ricetta: se la prima riga e' passata (il portale non l'ha
+        ancora segnata erogata), quella futura piu' vicina. Una riga passata si ritorna solo se tutte le date si leggono e
+        nessuna e' futura: chi la riceve archivia la ricetta."""
         _passo(self.passo_elenco)
         self.lista = _Form(self.s, _get(self.s, LISTA_URL), L)
         src = L + ":filterPrescriptionNavigate"
@@ -540,6 +543,14 @@ class CupSession:
                           f"date prenotate diverse {len({x.quando for x in self.prenotate})}, "
                           f"descrizioni vuote {sum(1 for x in self.prenotate if not x.cosa)}")
         self.riga = pren[0]
+        adesso = datetime.now(ZoneInfo("Europe/Rome")).replace(tzinfo=None)
+        self.gia_fatte = {_norm(_cosa(r)) for r, s in zip(righe, stati) if s.upper() in ("PRENOTATO", "EROGATO")
+                          and (q := _date(_text(r))) and q < adesso}
+        if self.righe_prenotate and self.righe_prenotate[0][0] == pren[0] and self.righe_prenotate[0][1] < adesso:
+            future = [i for q, i in sorted((q, i) for i, q, _ in self.righe_prenotate) if q >= adesso]
+            if not future and len(self.righe_prenotate) < len(pren):
+                raise CupError("Un'altra prenotazione della ricetta ha la data non leggibile")
+            self.riga = (future or pren)[0]
         self.note_attuale = note_lista(righe[self.riga])
         riga = righe[self.riga]
         quando = _date(_text(riga))
@@ -1130,7 +1141,10 @@ def check(cf, nre, zona="sede"):
     att = cup.attuale()
     doppi = doppioni(cup.prenotate)
     if doppi and cup.n_prenotate == len(cup.prenotate):  # prenotata piu' volte: prima sceglie l'utente, poi si cerca
-        return {"attuale": att, "slots": [], "sessione": cup, "migliori": [], "doppioni": doppi}
+        return {"attuale": att, "slots": [], "sessione": cup, "migliori": [], "doppioni": doppi,
+                "ciclo": any(_norm(x.cosa) in cup.gia_fatte for x in doppi)}
+    if att.quando < datetime.now(ZoneInfo("Europe/Rome")).replace(tzinfo=None):  # nessuna futura: niente "Sposta"
+        return {"attuale": att, "slots": [], "sessione": cup, "migliori": []}
     try:
         slots = cup.alternative(estendi=estensioni(zona))
     except SenzaSposta as e:  # la prenotazione si legge lo stesso: si aggiorna quella, senza date
@@ -1279,11 +1293,12 @@ def note_riepilogo(page):
 
 
 def prenota(cf, nre, slot, sessione=None, zona="sede", dry_run=True, libera=False, nuova=False, calendario=None,
-            fase=None, contatti=None):
+            fase=None, contatti=None, attesa=None):
     """Come _prenota, e nel diario (e in TEMPI) quanto e' durata ogni fase: per capire dove va il tempo di una
     prenotazione. fase: funzione chiamata con "riepilogo", "conferma" (prima di inviarla: da li' l'esito puo'
     essere incerto) e "verifica"; un suo errore non ferma la prenotazione. contatti: {"email", "cellulare"}
-    facoltativi, da scrivere nel Riepilogo (CupSession.prepara_contatti); com'e' andata resta in CONTATTI."""
+    facoltativi, da scrivere nel Riepilogo (CupSession.prepara_contatti); com'e' andata resta in CONTATTI.
+    attesa: la data (datetime) dell'appuntamento che l'utente vuole spostare; se il portale ne da' un altro, CupError."""
     tempi, inizio = [], [time.time()]
     TEMPI.clear()
     NOTE.clear()
@@ -1304,14 +1319,15 @@ def prenota(cf, nre, slot, sessione=None, zona="sede", dry_run=True, libera=Fals
             if nome == "conferma":  # la Conferma non e' ancora partita: senza lo stato salvato non si invia
                 raise CupError("Non riesco a salvare lo stato della prenotazione: non confermo") from None
     try:
-        return _prenota(cf, nre, slot, sessione, zona, dry_run, libera, nuova, tappa, calendario, avvisa, contatti)
+        return _prenota(cf, nre, slot, sessione, zona, dry_run, libera, nuova, tappa, calendario, avvisa, contatti,
+                        attesa)
     finally:
         tappa("fine")
         DIARIO.append("tempi: " + ", ".join(tempi))
 
 
 def _prenota(cf, nre, slot, sessione, zona, dry_run, libera, nuova, tappa, calendario=None, fase=lambda nome: None,
-             contatti=None):
+             contatti=None, attesa=None):
     """Sposta la prenotazione sullo slot. sessione: quella del controllo che ha trovato lo slot
     (lo tiene bloccato per noi); se manca o fallisce si riparte da una sessione nuova.
     Con dry_run si ferma al Riepilogo. Ritorna un messaggio; CupError se un controllo fallisce.
@@ -1347,6 +1363,9 @@ def _prenota(cf, nre, slot, sessione, zona, dry_run, libera, nuova, tappa, calen
     else:
         lista = CupSession(cf, nre)  # sessione a parte: non tocca lo stato di quella del controllo
         att = lista.attuale()
+        if attesa and att.quando != attesa:
+            raise CupError(f"L'appuntamento da spostare era del {attesa:%d/%m/%Y %H:%M}, ora la ricetta ha quello del "
+                           f"{att.quando:%d/%m/%Y %H:%M}: non sposto")
         if lista.n_prenotate > len(lista.prenotate):  # una riga prenotata senza data leggibile
             raise CupError("Elenco delle prenotazioni non leggibile del tutto: non sposto")
         # piu' prestazioni prenotate nello stesso appuntamento: si spostano insieme o niente
@@ -1391,7 +1410,8 @@ def _prenota(cf, nre, slot, sessione, zona, dry_run, libera, nuova, tappa, calen
         if nuova:
             cup.appuntamenti(cup.fino_agli_appuntamenti(cup.ricetta()), estendi=estensioni(zona))
         else:
-            cup.attuale()
+            if cup.attuale().quando != att.quando:  # passato proprio adesso: "Sposta" sarebbe di un altro
+                raise CupError("L'appuntamento da spostare e' cambiato: non sposto")
             cup.alternative(estendi=estensioni(zona))
         try:
             s, testo, data_riep, dopo, page = arriva_al_riepilogo(cup)
